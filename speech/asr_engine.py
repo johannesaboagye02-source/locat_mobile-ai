@@ -9,59 +9,43 @@ import threading
 from math import gcd
 
 import numpy as np
-import onnxruntime as ort
 import soundfile as sf
-from huggingface_hub import snapshot_download
+from faster_whisper import WhisperModel
 from scipy.signal import resample_poly
-from transformers import AutoProcessor
 
 
 class KasaASREngine:
-    """Standalone Automatic Speech Recognition engine."""
+    """Local CPU Automatic Speech Recognition using faster-whisper."""
 
-    def __init__(self, repo_id: str | None = None) -> None:
-        self.repo_id = repo_id or os.getenv(
-            "KASA_ASR_REPO", "Johannes2020/kasaASR-mobile"
-        )
+    def __init__(self, model_size: str | None = None) -> None:
+        self.model_size = model_size or os.getenv("KASA_ASR_MODEL", "small")
         self._lock = threading.Lock()
-        self._processor = None
-        self._session: ort.InferenceSession | None = None
+        self._model: WhisperModel | None = None
         self._ffmpeg_bin = shutil.which("ffmpeg")
 
-    def _build_session_options(self) -> ort.SessionOptions:
-        options = ort.SessionOptions()
-        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        options.intra_op_num_threads = min(os.cpu_count() or 4, 8)
-        options.inter_op_num_threads = 1
-        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        return options
-
     def load(self) -> None:
-        if self._session is not None:
+        if self._model is not None:
             return
         with self._lock:
-            if self._session is None:
-                model_dir = snapshot_download(repo_id=self.repo_id)
-                self._processor = AutoProcessor.from_pretrained(model_dir)
-                self._session = ort.InferenceSession(
-                    os.path.join(model_dir, "model_quantized.onnx"),
-                    sess_options=self._build_session_options(),
-                    providers=["CPUExecutionProvider"],
+            if self._model is None:
+                self._model = WhisperModel(
+                    self.model_size,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=min(os.cpu_count() or 4, 8),
                 )
 
     def warmup(self) -> None:
-        """Pre-load weights and run a dummy one-second pass."""
+        """Pre-load model weights and run a short inference."""
         self.load()
-        if self._session is not None and self._processor is not None:
+        if self._model is not None:
             dummy = np.zeros(16000, dtype=np.float32)
-            inputs = self._processor(dummy, sampling_rate=16000, return_tensors="np")
-            self._session.run(
-                ["logits"],
-                {
-                    "input_features": inputs["input_features"].astype("float32"),
-                    "attention_mask": inputs["attention_mask"].astype("int32"),
-                },
+            segments, _ = self._model.transcribe(
+                dummy,
+                beam_size=1,
+                vad_filter=False,
             )
+            list(segments)
 
     def _decode_ffmpeg(self, audio_bytes: bytes) -> np.ndarray | None:
         if not self._ffmpeg_bin:
@@ -128,33 +112,46 @@ class KasaASREngine:
             waveform, _ = librosa.load(temporary_file.name, sr=16000, mono=True)
             return waveform.astype(np.float32)
 
-    def _trim_silence(
-        self, waveform: np.ndarray, threshold: float = 0.008
-    ) -> np.ndarray:
-        if len(waveform) < 3200:
+    def _normalize_and_trim(self, waveform: np.ndarray) -> np.ndarray:
+        if len(waveform) == 0:
             return waveform
-        active_indices = np.where(np.abs(waveform) > threshold)[0]
+
+        waveform = waveform - np.mean(waveform)
+        peak = float(np.max(np.abs(waveform)))
+        if peak > 1e-5:
+            gain = min(0.85 / peak, 20.0)
+            waveform = waveform * gain
+
+        if len(waveform) < 8000:
+            return waveform
+        active_indices = np.where(np.abs(waveform) > 0.025)[0]
         if len(active_indices) == 0:
             return waveform
-        padding = 1600
+        padding = 4800
         start = max(0, int(active_indices[0]) - padding)
         end = min(len(waveform), int(active_indices[-1]) + padding)
         return waveform[start:end]
 
-    def transcribe(self, audio_bytes: bytes, filename: str = "audio.wav") -> str:
-        """Transcribe raw audio bytes into text."""
+    def transcribe(
+        self,
+        audio_bytes: bytes,
+        filename: str = "audio.wav",
+        language: str | None = "tw",
+    ) -> str:
+        """Transcribe raw audio bytes into text using multilingual Whisper."""
         self.load()
         waveform = self._to_16k_mono(audio_bytes, filename=filename)
-        waveform = self._trim_silence(waveform)
-        if len(waveform) < 800:
+        waveform = self._normalize_and_trim(waveform)
+        if len(waveform) < 1600:
             return ""
 
-        inputs = self._processor(waveform, sampling_rate=16000, return_tensors="np")
-        logits = self._session.run(
-            ["logits"],
-            {
-                "input_features": inputs["input_features"].astype("float32"),
-                "attention_mask": inputs["attention_mask"].astype("int32"),
-            },
-        )[0]
-        return self._processor.batch_decode(np.argmax(logits, axis=-1))[0].strip()
+        whisper_language = "en" if language in {"en", "en-GH"} else None
+        segments, _ = self._model.transcribe(
+            waveform,
+            language=whisper_language,
+            beam_size=5,
+            vad_filter=False,
+        )
+        return " ".join(
+            segment.text.strip() for segment in segments if segment.text.strip()
+        ).strip()
