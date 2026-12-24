@@ -1,0 +1,10 @@
+fastapi
+huggingface_hub
+librosa
+numpy
+onnxruntime
+python-multipart
+scipy
+soundfile
+transformers
+uvicorn[standard]

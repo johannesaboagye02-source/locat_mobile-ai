@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f172a">
+  <title>Kofi Live Voice Navigation Tester</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --card: #1e293b;
+      --accent: #10b981;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      background: var(--bg);
+      color: var(--text);
+      font: 16px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    button, input, select { font: inherit; }
+
+    .phone-frame {
+      width: min(100%, 480px);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      background: var(--card);
+      border-radius: 26px;
+      box-shadow: 0 20px 50px #0008;
+    }
+
+    .top-bar, .text-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .badge {
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: #334155;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .badge.online { background: #064e3b; color: #6ee7b7; }
+
+    select, input {
+      min-width: 0;
+      padding: 10px 12px;
+      border: 1px solid #475569;
+      border-radius: 12px;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .screen-stage {
+      min-height: 220px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      border: 2px solid #334155;
+      border-radius: 20px;
+      background: var(--bg);
+      text-align: center;
+      transition: border-color 0.2s ease;
+    }
+
+    .screen-stage.active-nav { border-color: var(--accent); }
+    .screen-icon { margin-bottom: 8px; font-size: 52px; }
+    .screen-title { margin: 0; font-size: 24px; }
+    .screen-desc { margin: 8px 0 0; color: var(--muted); }
+
+    .slots-pill {
+      max-width: 100%;
+      margin-top: 12px;
+      padding: 6px 10px;
+      display: none;
+      overflow-wrap: anywhere;
+      border-radius: 10px;
+      background: #064e3b;
+      color: #6ee7b7;
+      font-size: 13px;
+    }
+
+    .nav-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 7px;
+    }
+
+    .nav-btn, .send-btn {
+      padding: 9px 5px;
+      border: 0;
+      border-radius: 11px;
+      background: #334155;
+      color: var(--text);
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .nav-btn.active { background: var(--accent); color: #052e16; }
+
+    .log-box {
+      height: 170px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+      border-radius: 14px;
+      background: var(--bg);
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+
+    .msg-user { color: #7dd3fc; }
+    .msg-ai { color: #6ee7b7; }
+    .msg-sys { color: var(--muted); font-style: italic; }
+
+    .mic-btn {
+      width: 100%;
+      padding: 17px;
+      border: 0;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #052e16;
+      font-size: 17px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .mic-btn.listening { background: var(--danger); color: white; }
+    .mic-btn.speaking { background: var(--warn); color: #1e1b04; }
+    .mic-btn:disabled { cursor: not-allowed; opacity: 0.55; }
+    .text-row input { flex: 1; }
+    .send-btn { padding-inline: 16px; background: #2563eb; }
+
+    @media (max-width: 380px) {
+      body { padding: 10px; }
+      .phone-frame { padding: 14px; }
+      .nav-btn { font-size: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="phone-frame">
+    <header class="top-bar">
+      <span id="wsStatus" class="badge" role="status">Connecting…</span>
+      <label>
+        <span class="sr-only">Assistant language</span>
+        <select id="langSelect" aria-label="Assistant language">
+          <option value="en-GH">Ghanaian English</option>
+          <option value="tw">Asante Twi</option>
+        </select>
+      </label>
+    </header>
+
+    <section id="screenStage" class="screen-stage" aria-live="polite">
+      <div id="screenIcon" class="screen-icon" aria-hidden="true">🏡</div>
+      <h1 id="screenTitle" class="screen-title">Home Screen</h1>
+      <p id="screenDesc" class="screen-desc">Say “Take me to market”, “Sell tomato”, or “Find transport”.</p>
+      <div id="slotsPill" class="slots-pill"></div>
+    </section>
+
+    <nav id="navStrip" class="nav-strip" aria-label="Demo screens"></nav>
+
+    <section id="logBox" class="log-box" aria-label="Conversation log" aria-live="polite">
+      <div class="msg-sys">Ready. Start a live conversation or type a message below.</div>
+    </section>
+
+    <button id="micBtn" class="mic-btn" type="button" disabled>
+      Connecting to voice server…
+    </button>
+
+    <form id="textForm" class="text-row">
+      <input id="textInput" type="text" maxlength="4000"
+             placeholder="Or type “Take me to market” to test AI + TTS…"
+             autocomplete="off">
+      <button id="sendBtn" class="send-btn" type="submit">Send</button>
+    </form>
+  </main>
+
+  <script>
+    "use strict";
+
+    const SCREENS = {
+      home: { icon: "🏡", title: "Home Screen", desc: "Your farm dashboard and quick actions." },
+      market: { icon: "🛒", title: "Market Screen", desc: "Check crop prices and buyers." },
+      sell: { icon: "🌾", title: "Sell Produce", desc: "Tell Kofi your crop, quantity, and price." },
+      transport: { icon: "🚚", title: "Transport & Riders", desc: "Find a truck or nearby rider." },
+      map: { icon: "🗺️", title: "Map Explorer", desc: "Explore farms, markets, and nearby vehicles." },
+      profile: { icon: "👤", title: "Farmer Profile", desc: "View your account details." },
+      settings: { icon: "⚙️", title: "Settings", desc: "Change your language and preferences." }
+    };
+
+    const state = {
+      socket: null,
+      reconnectTimer: null,
+      handsFree: false,
+      recording: false,
+      thinking: false,
+      playing: false,
+      turnComplete: true,
+      recorder: null,
+      stream: null,
+      audioContext: null,
+      analyser: null,
+      monitorGain: null,
+      vadTimer: null,
+      recordingStartedAt: 0,
+      speechDetected: false,
+      audioChunks: [],
+      recordingFormat: "webm",
+      audioQueue: [],
+      currentAudio: null,
+      playbackToken: 0,
+      resumeTimer: null
+    };
+
+    const elements = {
+      wsStatus: document.getElementById("wsStatus"),
+      langSelect: document.getElementById("langSelect"),
+      screenStage: document.getElementById("screenStage"),
+      screenIcon: document.getElementById("screenIcon"),
+      screenTitle: document.getElementById("screenTitle"),
+      screenDesc: document.getElementById("screenDesc"),
+      slotsPill: document.getElementById("slotsPill"),
+      navStrip: document.getElementById("navStrip"),
+      logBox: document.getElementById("logBox"),
+      micBtn: document.getElementById("micBtn"),
+      textForm: document.getElementById("textForm"),
+      textInput: document.getElementById("textInput"),
+      sendBtn: document.getElementById("sendBtn")
+    };
+
+    function addLog(text, className = "msg-sys") {
+      const line = document.createElement("div");
+      line.className = className;
+      line.textContent = text;
+      elements.logBox.appendChild(line);
+      elements.logBox.scrollTop = elements.logBox.scrollHeight;
+    }
+
+    function switchScreen(target, slots = {}) {
+      const screen = SCREENS[target];
+      if (!screen) {
+        addLog(`Unknown navigation target: ${target}`, "msg-sys");
+        return;
+      }
+
+      elements.screenIcon.textContent = screen.icon;
+      elements.screenTitle.textContent = screen.title;
+      elements.screenDesc.textContent = screen.desc;
+      elements.screenStage.classList.add("active-nav");
+      window.setTimeout(() => elements.screenStage.classList.remove("active-nav"), 800);
+
+      elements.navStrip.querySelectorAll("button").forEach((button) => {
+        button.classList.toggle("active", button.dataset.screen === target);
+      });
+
+      if (slots && Object.keys(slots).length > 0) {
+        elements.slotsPill.hidden = false;
+        elements.slotsPill.style.display = "inline-block";
+        elements.slotsPill.textContent = `Detected: ${JSON.stringify(slots)}`;
+      } else {
+        elements.slotsPill.style.display = "none";
+      }
+    }
+
+    function buildNavigation() {
+      for (const [target, screen] of Object.entries(SCREENS)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `nav-btn${target === "home" ? " active" : ""}`;
+        button.dataset.screen = target;
+        button.textContent = screen.title.replace(" Screen", "");
+        button.addEventListener("click", () => switchScreen(target));
+        elements.navStrip.appendChild(button);
+      }
+    }
+
+    function updateMicButton() {
+      const connected = state.socket?.readyState === WebSocket.OPEN;
+      elements.micBtn.disabled = !connected && !state.handsFree;
+
+      if (!state.handsFree) {
+        elements.micBtn.className = `mic-btn${state.playing ? " speaking" : ""}`;
+        elements.micBtn.textContent = state.playing
+          ? "🔊 Stop Kofi speaking"
+          : connected ? "🎙️ Start hands-free conversation" : "Connecting to voice server…";
+      } else if (state.playing) {
+        elements.micBtn.className = "mic-btn speaking";
+        elements.micBtn.textContent = "🔊 Kofi speaking — tap to interrupt";
+      } else if (state.recording) {
+        elements.micBtn.className = "mic-btn listening";
+        elements.micBtn.textContent = "👂 Listening — pause to send";
+      } else {
+        elements.micBtn.className = "mic-btn";
+        elements.micBtn.textContent = state.thinking
+          ? "⏳ Kofi is thinking…"
+          : "🎙️ Hands-free conversation on — tap to stop";
+      }
+    }
+
+    function sendSocketMessage(message) {
+      if (state.socket?.readyState !== WebSocket.OPEN) return false;
+      state.socket.send(JSON.stringify(message));
+      return true;
+    }
+
+    function handleSocketMessage(event) {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        addLog("Received an invalid message from the server.", "msg-sys");
+        return;
+      }
+
+      switch (message.type) {
+        case "ready":
+          sendSocketMessage({
+            type: "config",
+            session_id: `browser_${getSessionId()}`,
+            language: elements.langSelect.value
+          });
+          break;
+        case "configured":
+          break;
+        case "transcript":
+          addLog(`You (ASR): “${message.text}” [${message.language}]`, "msg-user");
+          break;
+        case "ai_action":
+          state.thinking = false;
+          addLog(`Kofi: ${message.reply}`, "msg-ai");
+          if (message.nav_target) switchScreen(message.nav_target, message.slots || {});
+          updateMicButton();
+          break;
+        case "audio_chunk":
+          state.audioQueue.push(message.audio_base64);
+          if (!state.playing) playNextChunk();
+          break;
+        case "turn_complete":
+          state.turnComplete = true;
+          maybeResumeListening();
+          break;
+        case "interrupted":
+          state.thinking = false;
+          state.turnComplete = true;
+          maybeResumeListening();
+          break;
+        case "error":
+          state.thinking = false;
+          state.turnComplete = true;
+          addLog(`Server: ${message.detail}`, "msg-sys");
+          updateMicButton();
+          maybeResumeListening();
+          break;
+        case "pong":
+          break;
+        default:
+          break;
+      }
+    }
+
+    function getSessionId() {
+      const key = "kofi-browser-session";
+      let sessionId = sessionStorage.getItem(key);
+      if (!sessionId) {
+        sessionId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        sessionStorage.setItem(key, sessionId);
+      }
+      return sessionId;
+    }
+
+    function connectWebSocket() {
+      if (state.socket && (
+        state.socket.readyState === WebSocket.OPEN ||
+        state.socket.readyState === WebSocket.CONNECTING
+      )) return;
+
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${protocol}//${location.host}/ws/live-voice`);
+      state.socket = socket;
+      socket.onopen = () => {
+        elements.wsStatus.textContent = "Connected";
+        elements.wsStatus.classList.add("online");
+        updateMicButton();
+        maybeResumeListening();
+      };
+      socket.onmessage = handleSocketMessage;
+      socket.onerror = () => {
+        addLog("WebSocket connection error.", "msg-sys");
+      };
+      socket.onclose = () => {
+        if (state.socket !== socket) return;
+        elements.wsStatus.textContent = "Disconnected — reconnecting";
+        elements.wsStatus.classList.remove("online");
+        updateMicButton();
+        if (state.recording) stopRecording();
+        if (state.handsFree && !state.recording) {
+          state.thinking = false;
+          state.turnComplete = true;
+          stopPlayback();
+        }
+        window.clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = window.setTimeout(connectWebSocket, 1500);
+      };
+    }
+
+    function stopPlayback() {
+      state.playbackToken += 1;
+      state.audioQueue = [];
+      if (state.currentAudio) {
+        state.currentAudio.pause();
+        state.currentAudio.removeAttribute("src");
+        state.currentAudio = null;
+      }
+      state.playing = false;
+      updateMicButton();
+    }
+
+    function playNextChunk() {
+      if (state.audioQueue.length === 0) {
+        state.currentAudio = null;
+        state.playing = false;
+        updateMicButton();
+        maybeResumeListening();
+        return;
+      }
+
+      state.playing = true;
+      updateMicButton();
+      const token = ++state.playbackToken;
+      const audio = new Audio(`data:audio/wav;base64,${state.audioQueue.shift()}`);
+      state.currentAudio = audio;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (token !== state.playbackToken) return;
+        state.currentAudio = null;
+        state.playing = false;
+        playNextChunk();
+      };
+      audio.addEventListener("ended", finish, { once: true });
+      audio.addEventListener("error", () => {
+        addLog("Could not play the audio reply.", "msg-sys");
+        finish();
+      }, { once: true });
+      audio.play().catch(() => finish());
+    }
+
+    function maybeResumeListening() {
+      if (
+        !state.handsFree || state.recording || state.playing ||
+        state.audioQueue.length > 0 || !state.turnComplete
+      ) return;
+      window.clearTimeout(state.resumeTimer);
+      state.resumeTimer = window.setTimeout(startRecordingTurn, 300);
+    }
+
+    function getRecordingOptions() {
+      const candidates = [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/mp4",
+        "audio/ogg;codecs=opus"
+      ];
+      const mimeType = typeof MediaRecorder.isTypeSupported === "function"
+        ? candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate))
+        : undefined;
+      const format = mimeType?.includes("mp4")
+        ? "mp4"
+        : mimeType?.includes("ogg") ? "ogg" : "webm";
+      return { mimeType, format };
+    }
+
+    async function startRecordingTurn() {
+      if (!state.handsFree || state.recording || state.playing) return;
+      if (state.socket?.readyState !== WebSocket.OPEN) {
+        addLog("Waiting for the voice server connection.", "msg-sys");
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+        addLog("This browser does not support microphone recording.", "msg-sys");
+        state.handsFree = false;
+        updateMicButton();
+        return;
+      }
+
+      try {
+        state.stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
+        });
+        const options = getRecordingOptions();
+        state.recorder = options.mimeType
+          ? new MediaRecorder(state.stream, { mimeType: options.mimeType })
+          : new MediaRecorder(state.stream);
+        state.recordingFormat = options.format;
+        state.audioChunks = [];
+        state.turnComplete = false;
+        state.thinking = false;
+        state.speechDetected = false;
+        state.recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) state.audioChunks.push(event.data);
+        };
+        state.recorder.onstop = handleRecordingStopped;
+
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (AudioContextClass) {
+          state.audioContext = new AudioContextClass();
+          const source = state.audioContext.createMediaStreamSource(state.stream);
+          state.analyser = state.audioContext.createAnalyser();
+          state.analyser.fftSize = 1024;
+          source.connect(state.analyser);
+          state.monitorGain = state.audioContext.createGain();
+          state.monitorGain.gain.value = 0;
+          state.analyser.connect(state.monitorGain);
+          state.monitorGain.connect(state.audioContext.destination);
+        }
+
+        state.recordingStartedAt = Date.now();
+        state.recorder.start(250);
+        state.recording = true;
+        updateMicButton();
+        startSilenceDetection();
+      } catch (error) {
+        cleanupRecordingResources();
+        state.recording = false;
+        state.turnComplete = true;
+        addLog(`Could not start microphone: ${error.message || error}`, "msg-sys");
+        updateMicButton();
+      }
+    }
+
+    function startSilenceDetection() {
+      window.clearInterval(state.vadTimer);
+      const samples = state.analyser
+        ? new Uint8Array(state.analyser.fftSize)
+        : null;
+      let noiseFloor = 0.008;
+      let speechFrames = 0;
+      let speechStarted = false;
+      let silenceMs = 0;
+
+      state.vadTimer = window.setInterval(() => {
+        if (!state.recording) return;
+        const elapsedMs = Date.now() - state.recordingStartedAt;
+        if (!state.analyser || !samples) {
+          if (elapsedMs >= 20000) stopRecording();
+          return;
+        }
+        state.analyser.getByteTimeDomainData(samples);
+        let energy = 0;
+        for (const sample of samples) {
+          const normalized = (sample - 128) / 128;
+          energy += normalized * normalized;
+        }
+        const rms = Math.sqrt(energy / samples.length);
+        const threshold = Math.max(0.018, noiseFloor * 2.8);
+
+        if (rms > threshold) {
+          speechFrames += 1;
+          silenceMs = 0;
+          if (speechFrames >= 2) {
+            speechStarted = true;
+            state.speechDetected = true;
+          }
+        } else if (speechStarted) {
+          silenceMs += 100;
+        } else {
+          speechFrames = 0;
+          noiseFloor = Math.min(0.06, noiseFloor * 0.9 + rms * 0.1);
+        }
+
+        if ((speechStarted && silenceMs >= 1000) || elapsedMs >= 20000) {
+          stopRecording();
+        }
+      }, 100);
+    }
+
+    function stopRecording() {
+      window.clearInterval(state.vadTimer);
+      if (state.recorder && state.recorder.state !== "inactive") {
+        state.recorder.stop();
+      } else {
+        state.recording = false;
+        cleanupRecordingResources();
+        updateMicButton();
+      }
+    }
+
+    function cleanupRecordingResources() {
+      window.clearInterval(state.vadTimer);
+      state.vadTimer = null;
+      state.stream?.getTracks().forEach((track) => track.stop());
+      state.stream = null;
+      state.analyser?.disconnect();
+      state.monitorGain?.disconnect();
+      state.monitorGain = null;
+      if (state.audioContext && state.audioContext.state !== "closed") {
+        state.audioContext.close().catch(() => {});
+      }
+      state.audioContext = null;
+      state.analyser = null;
+    }
+
+    function handleRecordingStopped() {
+      const chunks = state.audioChunks;
+      const format = state.recordingFormat;
+      const hadSpeech = state.speechDetected && chunks.some((chunk) => chunk.size > 0);
+      state.recording = false;
+      cleanupRecordingResources();
+      updateMicButton();
+
+      if (!hadSpeech) {
+        state.turnComplete = true;
+        addLog("No speech was detected. Try speaking a little closer to the microphone.", "msg-sys");
+        maybeResumeListening();
+        return;
+      }
+
+      const blob = new Blob(chunks, { type: state.recorder?.mimeType || "audio/webm" });
+      state.thinking = true;
+      updateMicButton();
+      const reader = new FileReader();
+      reader.onerror = () => {
+        state.thinking = false;
+        state.turnComplete = true;
+        addLog("Could not read the recorded audio.", "msg-sys");
+        updateMicButton();
+        maybeResumeListening();
+      };
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
+        if (!base64 || !sendSocketMessage({
+          type: "audio_turn",
+          format,
+          audio_base64: base64
+        })) {
+          state.thinking = false;
+          state.turnComplete = true;
+          addLog("Could not send audio; the voice server is disconnected.", "msg-sys");
+          updateMicButton();
+          maybeResumeListening();
+        }
+      };
+      reader.readAsDataURL(blob);
+    }
+
+    async function toggleHandsFree() {
+      if (state.playing) {
+        stopPlayback();
+        sendSocketMessage({ type: "interrupt" });
+        state.handsFree = true;
+        state.turnComplete = true;
+        await startRecordingTurn();
+        return;
+      }
+
+      if (state.handsFree) {
+        state.handsFree = false;
+        window.clearTimeout(state.resumeTimer);
+        if (state.recording) stopRecording();
+        stopPlayback();
+        sendSocketMessage({ type: "interrupt" });
+        addLog("Hands-free conversation stopped.", "msg-sys");
+      } else {
+        state.handsFree = true;
+        addLog("Hands-free conversation started. Speak after the listening prompt.", "msg-sys");
+        await startRecordingTurn();
+      }
+      updateMicButton();
+    }
+
+    async function sendTextTurn(event) {
+      event?.preventDefault();
+      const text = elements.textInput.value.trim();
+      if (!text || elements.sendBtn.disabled) return;
+      elements.textInput.value = "";
+      addLog(`You (text): “${text}”`, "msg-user");
+      elements.sendBtn.disabled = true;
+      state.thinking = true;
+      state.turnComplete = false;
+      updateMicButton();
+
+      try {
+        const chatResponse = await fetch("/api/v1/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: text,
+            session_id: `browser_${getSessionId()}`,
+            language: elements.langSelect.value
+          })
+        });
+        const action = await chatResponse.json();
+        if (!chatResponse.ok) throw new Error(action.detail || "Chat request failed.");
+        addLog(`Kofi: ${action.reply}`, "msg-ai");
+        if (action.nav_target) switchScreen(action.nav_target, action.slots || {});
+
+        const ttsResponse = await fetch("/api/v1/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: action.reply })
+        });
+        const ttsResult = await ttsResponse.json();
+        if (!ttsResponse.ok) throw new Error(ttsResult.detail || "Speech synthesis failed.");
+        state.audioQueue.push(ttsResult.audio_base64);
+        state.turnComplete = true;
+        if (!state.playing) playNextChunk();
+      } catch (error) {
+        state.turnComplete = true;
+        addLog(`Request failed: ${error.message || error}`, "msg-sys");
+      } finally {
+        state.thinking = false;
+        elements.sendBtn.disabled = false;
+        updateMicButton();
+        maybeResumeListening();
+      }
+    }
+
+    elements.micBtn.addEventListener("click", toggleHandsFree);
+    elements.textForm.addEventListener("submit", sendTextTurn);
+    elements.langSelect.addEventListener("change", () => {
+      sendSocketMessage({
+        type: "config",
+        language: elements.langSelect.value
+      });
+    });
+
+    buildNavigation();
+    connectWebSocket();
+    updateMicButton();
+  </script>
+</body>
+</html>
