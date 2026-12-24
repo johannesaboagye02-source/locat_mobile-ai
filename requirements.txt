@@ -1,5 +1,4 @@
 fastapi
-faster-whisper
 huggingface_hub
 librosa
 numpy
