@@ -8,12 +8,14 @@ import logging
 import os
 import re
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import numpy as np
 from fastapi import (
     FastAPI,
     File,
@@ -46,9 +48,22 @@ WARMUP_ON_START = os.getenv("WARMUP_ON_START", "true").lower() in {
     "true",
     "yes",
 }
+ASR_DEBUG_AUDIO = os.getenv("ASR_DEBUG_AUDIO", "false").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+ASR_DEBUG_AUDIO_DIR = Path(os.getenv("ASR_DEBUG_AUDIO_DIR", "/tmp"))
 models_warmed_up = False
 _ai_session_locks: dict[str, threading.Lock] = {}
 _ai_session_locks_guard = threading.Lock()
+
+
+def _save_debug_audio(path: Path, raw_audio: bytes) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as debug_file:
+        os.fchmod(debug_file.fileno(), 0o600)
+        debug_file.write(raw_audio)
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -121,7 +136,7 @@ app.add_middleware(
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: str = Field(default="default", min_length=1, max_length=128)
-    language: str = Field(default="en-GH", min_length=2, max_length=16)
+    language: str = Field(default="tw", min_length=2, max_length=16)
 
 
 class TTSIn(BaseModel):
@@ -181,7 +196,7 @@ async def tts_turn(body: TTSIn) -> dict[str, str]:
 async def voice_turn(
     audio: UploadFile = File(...),
     session_id: str = Form("default"),
-    language: str = Form("en-GH"),
+    language: str = Form("tw"),
 ) -> dict[str, Any]:
     raw_audio = await audio.read(MAX_AUDIO_BYTES + 1)
     if not raw_audio:
@@ -198,7 +213,7 @@ async def voice_turn(
     extension = os.path.splitext(audio.filename or "turn.wav")[1].lower().lstrip(".")
     audio_format = extension if extension in ALLOWED_AUDIO_FORMATS else "wav"
     transcript = await asyncio.to_thread(
-        asr.transcribe, raw_audio, f"turn.{audio_format}"
+        asr.transcribe, raw_audio, f"turn.{audio_format}", language
     )
     action = await asyncio.to_thread(
         _respond,
@@ -220,7 +235,7 @@ async def voice_turn(
 
 class LiveCallSession:
     def __init__(
-        self, session_id: str | None = None, language: str = "en-GH"
+        self, session_id: str | None = None, language: str = "tw"
     ) -> None:
         self.session_id = session_id or f"live_{uuid4().hex}"
         self.language = language
@@ -270,9 +285,43 @@ async def live_voice_ws(websocket: WebSocket) -> None:
             if len(raw_audio) > MAX_AUDIO_BYTES:
                 raise ValueError("Audio payload exceeds the size limit.")
 
+            if ASR_DEBUG_AUDIO:
+                debug_path = ASR_DEBUG_AUDIO_DIR / f"last_browser_turn.{audio_format}"
+                try:
+                    await asyncio.to_thread(_save_debug_audio, debug_path, raw_audio)
+                except OSError:
+                    logger.exception("Could not save debug audio to %s.", debug_path)
+
+                waveform = await asyncio.to_thread(
+                    asr._to_16k_mono, raw_audio, f"turn.{audio_format}"
+                )
+                peak = float(np.max(np.abs(waveform))) if waveform.size else 0.0
+                rms = (
+                    float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
+                    if waveform.size
+                    else 0.0
+                )
+                logger.info(
+                    "BROWSER TURN: %d bytes | %.2f sec | peak=%.4f | rms=%.4f",
+                    len(raw_audio),
+                    len(waveform) / 16000.0,
+                    peak,
+                    rms,
+                )
+
+            inference_started = time.perf_counter()
             transcript = await asyncio.to_thread(
-                asr.transcribe, raw_audio, f"turn.{audio_format}"
+                asr.transcribe,
+                raw_audio,
+                f"turn.{audio_format}",
+                session.language,
             )
+            if ASR_DEBUG_AUDIO:
+                logger.info(
+                    "ASR OUTPUT: %.2fs | %r",
+                    time.perf_counter() - inference_started,
+                    transcript,
+                )
             if generation != session.generation:
                 return
 

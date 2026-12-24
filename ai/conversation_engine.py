@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-import json
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.request import Request, urlopen
+
+from ai.tools import ToolCall, ToolRegistry
+from ai.tools.defaults import create_tool_registry
+from ai.tools.schemas import ToolResult
+from integrations.gharvest.marketplace import MarketplaceAdapter
 
 
 @dataclass
@@ -13,7 +15,7 @@ class AIActionResponse:
     """Structured output for voice playback and app navigation."""
 
     spoken_reply: str
-    language: str = "en-GH"
+    language: str = "tw"
     intent: str = "general"
     nav_target: str | None = None
     slots: dict[str, Any] = field(default_factory=dict)
@@ -21,7 +23,7 @@ class AIActionResponse:
 
 
 class KofiConversationEngine:
-    """Rule-based voice navigation with optional LLM answers for open questions."""
+    """Rule-based voice navigation with an optional in-process model adapter."""
 
     COMMAND_ALIASES = {
         "cancel": ("cancel", "stop", "gyae", "forget it", "leave it"),
@@ -122,17 +124,20 @@ class KofiConversationEngine:
         self,
         max_history: int = 12,
         llm_fn: Callable[[str, str, list[dict[str, str]]], str] | None = None,
+        tool_registry: ToolRegistry | None = None,
+        marketplace_adapter: MarketplaceAdapter | None = None,
     ) -> None:
         if max_history < 1:
             raise ValueError("max_history must be at least 1")
+        if tool_registry is not None and marketplace_adapter is not None:
+            raise ValueError("Pass either tool_registry or marketplace_adapter, not both.")
         self.max_history = max_history
         self.llm_fn = llm_fn
-        self.ollama_url = os.getenv("OLLAMA_URL", "").strip()
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
+        self.tool_registry = tool_registry or create_tool_registry(marketplace_adapter)
         self._sessions: dict[str, list[dict[str, str]]] = {}
         self._pending_flow: dict[str, dict[str, Any]] = {}
 
-    def detect_language(self, text: str, hint: str = "en-GH") -> str:
+    def detect_language(self, text: str, hint: str = "tw") -> str:
         lower = (text or "").lower()
         if any(marker in lower for marker in self.TWI_MARKERS):
             return "tw"
@@ -174,7 +179,9 @@ class KofiConversationEngine:
             "sell": "Mereboa wo",
             "sell_produce": "Mereboa wo",
             "sell_produce_flow": "Yoo",
+            "sell_produce_confirmation": "Yoo",
             "sell_produce_complete": "Awie",
+            "sell_produce_unavailable": "Mereboa wo",
             "check_market": "Hwehwɛ gua",
             "find_transport": "Merehwehwɛ",
             "open_map": "Hwɛ map no",
@@ -246,61 +253,50 @@ class KofiConversationEngine:
         self._sessions.pop(session_id, None)
         self._pending_flow.pop(session_id, None)
 
+    def execute_tool_call(self, call: ToolCall) -> ToolResult:
+        return self.tool_registry.execute(call)
+
+    def _confirmation_choice(self, text: str) -> bool | None:
+        normalized = re.sub(r"[.!?,']", "", text.lower()).strip()
+        first_word = normalized.split(maxsplit=1)[0] if normalized else ""
+        if normalized in {"go ahead", "do it", "publish it"} or first_word in {
+            "yes",
+            "yeah",
+            "yep",
+            "okay",
+            "ok",
+            "sure",
+            "aane",
+            "yɛ",
+            "yoo",
+        }:
+            return True
+        if normalized in {"not now", "no, thanks"} or first_word in {
+            "no",
+            "nope",
+            "daabi",
+        }:
+            return False
+        return None
+
     def _ask_open_llm(
         self, user_text: str, language: str, session_id: str
     ) -> str | None:
-        history = self.get_history(session_id)
-        if self.llm_fn is not None:
-            answer = self.llm_fn(user_text, language, history).strip()
-            if answer:
-                return answer
-
-        if not self.ollama_url:
+        if self.llm_fn is None:
             return None
 
-        system_prompt = (
-            "You are Kofi, a helpful Ghanaian farming and market voice assistant "
-            "for users who may not read or write. Keep your answer under two short, "
-            "clear spoken sentences. For Ghanaian English, naturally mix in short "
-            "Asante Twi phrases such as 'Mereboa wo', 'Yoo', or 'Medaase'. "
-            + (
-                "Respond in natural Asante Twi."
-                if language == "tw"
-                else "Respond in simple, clear Ghanaian English."
-            )
-        )
-        request_body = {
-            "model": self.ollama_model,
-            "stream": False,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                *[
-                    {
-                        "role": "assistant" if turn["role"] == "assistant" else "user",
-                        "content": turn["text"],
-                    }
-                    for turn in history[-6:]
-                ],
-            ],
-        }
-        request = Request(
-            f"{self.ollama_url.rstrip('/')}/api/chat",
-            data=json.dumps(request_body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(request, timeout=8) as response:
-            result = json.loads(response.read().decode("utf-8"))
-        answer = result.get("message", {}).get("content", "").strip()
-        if not answer:
-            raise ValueError("Ollama returned an empty chat response")
-        return answer
+        answer = self.llm_fn(
+            user_text,
+            language,
+            self.get_history(session_id),
+        ).strip()
+        return answer or None
 
     def respond(
         self,
         user_text: str,
         session_id: str = "default",
-        language_hint: str = "en-GH",
+        language_hint: str = "tw",
     ) -> AIActionResponse:
         """Return a spoken response and an optional navigation action."""
         cleaned = (user_text or "").strip()
@@ -333,6 +329,81 @@ class KofiConversationEngine:
             is_twi = language == "tw"
 
         if flow is not None:
+            if flow["step"] == "confirm_listing":
+                decision = self._confirmation_choice(cleaned)
+                slots = {
+                    "crop": flow["crop"],
+                    "quantity": flow["quantity"],
+                    "price": flow["price"],
+                }
+                if decision is None:
+                    reply = (
+                        "Mesrɛ wo, ka sɛ aane sɛ wopɛ sɛ mepublish listing no, anaa daabi."
+                        if is_twi
+                        else "Please say yes to publish this listing, or no to cancel."
+                    )
+                    return self._reply(
+                        session_id,
+                        reply,
+                        language,
+                        "sell_produce_confirmation",
+                        "sell",
+                        slots,
+                        True,
+                    )
+                if not decision:
+                    self._pending_flow.pop(session_id, None)
+                    reply = (
+                        "Yoo, merempublish. Wɔamfa listing biara anto gua."
+                        if is_twi
+                        else "Okay, I will not publish it. No listing was created."
+                    )
+                    return self._reply(
+                        session_id,
+                        reply,
+                        language,
+                        "sell_produce_cancelled",
+                        "sell",
+                        slots,
+                    )
+
+                result = self.execute_tool_call(
+                    ToolCall(
+                        "publish_produce_listing",
+                        slots,
+                        confirmed_by_user=True,
+                    )
+                )
+                self._pending_flow.pop(session_id, None)
+                if result.status == "succeeded":
+                    reply = (
+                        f"Yoo, wɔatɔn {flow['quantity']} {flow['crop']} ato gua."
+                        if is_twi
+                        else f"Your listing for {flow['quantity']} units of {flow['crop']} at {flow['price']} cedis each has been published."
+                    )
+                    return self._reply(
+                        session_id,
+                        reply,
+                        language,
+                        "sell_produce_complete",
+                        "market",
+                        {**slots, **result.data},
+                    )
+
+                reply = (
+                    "GHarvest gua no nni connection seesei, enti wɔamfa listing no anto gua."
+                    if is_twi
+                    else "I could not publish the listing because the GHarvest marketplace is not connected. Nothing was published."
+                )
+                return self._reply(
+                    session_id,
+                    reply,
+                    language,
+                    "sell_produce_unavailable",
+                    "sell",
+                    slots,
+                )
+
             if flow["step"] == "ask_crop":
                 crop = self._extract_crop(cleaned) or cleaned.title()
                 flow["crop"] = crop
@@ -409,19 +480,21 @@ class KofiConversationEngine:
                     )
                 crop = flow.get("crop", "Produce")
                 quantity = flow.get("quantity", 1)
-                self._pending_flow.pop(session_id, None)
+                flow["price"] = price
+                flow["step"] = "confirm_listing"
                 reply = (
-                    f"Mawie! Mayɛ {crop} {quantity} a baako yɛ cedis {price} ato gua no so."
+                    f"Wopɛ sɛ mepublish {crop} {quantity} a baako yɛ cedis {price} ato gua no so? Ka aane anaa daabi."
                     if is_twi
-                    else f"Done! I listed {quantity} units of {crop} at {price} cedis each on the market."
+                    else f"You want to list {quantity} units of {crop} at {price} cedis each. Should I publish it?"
                 )
                 return self._reply(
                     session_id,
                     reply,
                     language,
-                    "sell_produce_complete",
-                    "market",
+                    "sell_produce_confirmation",
+                    "sell",
                     {"crop": crop, "quantity": quantity, "price": price},
+                    True,
                 )
 
         crop = self._extract_crop(cleaned)

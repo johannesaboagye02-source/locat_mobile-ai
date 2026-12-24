@@ -170,7 +170,7 @@
         <span class="sr-only">Assistant language</span>
         <select id="langSelect" aria-label="Assistant language">
           <option value="en-GH">Ghanaian English</option>
-          <option value="tw">Asante Twi</option>
+          <option value="tw" selected>Asante Twi</option>
         </select>
       </label>
     </header>
@@ -236,6 +236,7 @@
       playbackToken: 0,
       resumeTimer: null
     };
+    const pushToTalkMode = new URLSearchParams(location.search).get("pushToTalk") === "1";
 
     const elements = {
       wsStatus: document.getElementById("wsStatus"),
@@ -302,6 +303,18 @@
     function updateMicButton() {
       const connected = state.socket?.readyState === WebSocket.OPEN;
       elements.micBtn.disabled = !connected && !state.handsFree;
+
+      if (pushToTalkMode) {
+        elements.micBtn.className = `mic-btn${state.playing ? " speaking" : state.recording ? " listening" : ""}`;
+        elements.micBtn.textContent = state.playing
+          ? "🔊 Stop Kofi speaking"
+          : state.recording
+            ? `🔴 Recording (${((Date.now() - state.recordingStartedAt) / 1000).toFixed(1)}s) — Tap to Send`
+            : state.thinking
+              ? "⏳ Sending to ASR…"
+              : connected ? "🎙️ Tap to Speak (Manual Test)" : "Connecting to voice server…";
+        return;
+      }
 
       if (!state.handsFree) {
         elements.micBtn.className = `mic-btn${state.playing ? " speaking" : ""}`;
@@ -473,7 +486,7 @@
 
     function maybeResumeListening() {
       if (
-        !state.handsFree || state.recording || state.playing ||
+        pushToTalkMode || !state.handsFree || state.recording || state.playing ||
         state.audioQueue.length > 0 || !state.turnComplete
       ) return;
       window.clearTimeout(state.resumeTimer);
@@ -496,8 +509,8 @@
       return { mimeType, format };
     }
 
-    async function startRecordingTurn() {
-      if (!state.handsFree || state.recording || state.playing) return;
+    async function startRecordingTurn(manual = false) {
+      if ((!state.handsFree && !manual) || state.recording || state.playing) return;
       if (state.socket?.readyState !== WebSocket.OPEN) {
         addLog("Waiting for the voice server connection.", "msg-sys");
         return;
@@ -544,7 +557,14 @@
         state.recorder.start(250);
         state.recording = true;
         updateMicButton();
-        startSilenceDetection();
+        if (manual) {
+          state.vadTimer = window.setInterval(() => {
+            updateMicButton();
+            if (Date.now() - state.recordingStartedAt >= 20000) stopRecording();
+          }, 100);
+        } else {
+          startSilenceDetection();
+        }
       } catch (error) {
         cleanupRecordingResources();
         state.recording = false;
@@ -629,7 +649,8 @@
     function handleRecordingStopped() {
       const chunks = state.audioChunks;
       const format = state.recordingFormat;
-      const hadSpeech = state.speechDetected && chunks.some((chunk) => chunk.size > 0);
+      const hasAudio = chunks.some((chunk) => chunk.size > 0);
+      const hadSpeech = pushToTalkMode ? hasAudio : state.speechDetected && hasAudio;
       state.recording = false;
       cleanupRecordingResources();
       updateMicButton();
@@ -695,6 +716,23 @@
       updateMicButton();
     }
 
+    async function toggleMicrophone() {
+      if (!pushToTalkMode) {
+        await toggleHandsFree();
+        return;
+      }
+      if (state.playing) {
+        stopPlayback();
+        sendSocketMessage({ type: "interrupt" });
+      } else if (state.recording) {
+        stopRecording();
+      } else if (!state.thinking) {
+        state.turnComplete = false;
+        addLog("Manual recording started. Speak for up to 20 seconds, then tap to send.", "msg-sys");
+        await startRecordingTurn(true);
+      }
+    }
+
     async function sendTextTurn(event) {
       event?.preventDefault();
       const text = elements.textInput.value.trim();
@@ -742,7 +780,7 @@
       }
     }
 
-    elements.micBtn.addEventListener("click", toggleHandsFree);
+    elements.micBtn.addEventListener("click", toggleMicrophone);
     elements.textForm.addEventListener("submit", sendTextTurn);
     elements.langSelect.addEventListener("change", () => {
       sendSocketMessage({
