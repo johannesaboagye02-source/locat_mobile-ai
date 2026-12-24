@@ -53,7 +53,7 @@ class ConversationEngineTests(unittest.TestCase):
         response = engine.respond("Why are my tomato leaves yellow?")
 
         self.assertEqual(response.intent, "open_qa")
-        self.assertEqual(response.spoken_reply, "Check the soil moisture first.")
+        self.assertIn("Check the soil moisture first.", response.spoken_reply)
         self.assertEqual(received[0][0], "Why are my tomato leaves yellow?")
         self.assertEqual(received[0][2][-1]["role"], "user")
 
@@ -77,9 +77,28 @@ class ConversationEngineTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         payload = json.loads(request.data)
         self.assertEqual(result.intent, "open_qa")
-        self.assertEqual(result.spoken_reply, "Check the soil moisture first.")
+        self.assertIn("Check the soil moisture first.", result.spoken_reply)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 8)
         self.assertEqual(payload["model"], "test-model")
+
+    def test_command_classifier_extracts_intent_and_crop(self) -> None:
+        engine = KofiConversationEngine()
+
+        intent, confidence, slots = engine.classify_intent(
+            "Please take me to the market and check tomato prices"
+        )
+
+        self.assertEqual(intent, "market")
+        self.assertGreater(confidence, 0.0)
+        self.assertEqual(slots["crop"], "Tomato")
+
+    def test_en_gh_answers_use_a_twi_english_code_switch(self) -> None:
+        engine = KofiConversationEngine()
+
+        response = engine.respond("Open the market")
+
+        self.assertEqual(response.intent, "check_market")
+        self.assertTrue(response.spoken_reply.startswith("Hwehwɛ gua"))
 
 
 if __name__ == "__main__":

@@ -23,6 +23,43 @@ class AIActionResponse:
 class KofiConversationEngine:
     """Rule-based voice navigation with optional LLM answers for open questions."""
 
+    COMMAND_ALIASES = {
+        "cancel": ("cancel", "stop", "gyae", "forget it", "leave it"),
+        "sell": ("sell", "tɔn", "metɔn", "list produce", "put on market", "sell crop"),
+        "market": ("market", "price", "prices", "gua", "boɔ", "how much", "check cost"),
+        "transport": ("transport", "truck", "rider", "lorry", "lɔre", "okada", "aboboyaa", "find ride"),
+        "map": ("map", "location", "where am i", "show me", "asase mfonyin"),
+        "profile": ("profile", "account", "my details", "my name"),
+        "settings": ("settings", "options", "nhyehyɛe", "preferences"),
+        "home": ("home", "fie", "dashboard", "go back", "main screen"),
+        "greeting": ("akwaaba", "hello", "hi", "good morning", "good afternoon", "meda wo akye"),
+    }
+
+    TWI_NUMBER_WORDS = {
+        "zero": 0,
+        "hwee": 0,
+        "one": 1,
+        "baako": 1,
+        "two": 2,
+        "mmienu": 2,
+        "three": 3,
+        "mmiɛnsa": 3,
+        "four": 4,
+        "nnan": 4,
+        "five": 5,
+        "nnum": 5,
+        "six": 6,
+        "nsia": 6,
+        "seven": 7,
+        "nson": 7,
+        "eight": 8,
+        "nwɔtwe": 8,
+        "nine": 9,
+        "nkron": 9,
+        "ten": 10,
+        "edu": 10,
+    }
+
     TWI_MARKERS = (
         "ɛ",
         "ɔ",
@@ -101,6 +138,58 @@ class KofiConversationEngine:
             return "tw"
         return "tw" if hint.lower().startswith("tw") else "en-GH"
 
+    def classify_intent(self, text: str) -> tuple[str, float, dict[str, Any]]:
+        """Classify a user command and extract common navigation slots."""
+        lower = (text or "").lower()
+        scores: dict[str, float] = {}
+        for intent, aliases in self.COMMAND_ALIASES.items():
+            score = sum(
+                1.0 if re.search(rf"\b{re.escape(alias)}\b", lower) else 0.0
+                for alias in aliases
+            )
+            if score:
+                scores[intent] = score
+
+        if not scores:
+            return "fallback", 0.0, {}
+
+        intent = max(scores, key=scores.get)
+        confidence = min(1.0, scores[intent] / 2.0)
+        slots: dict[str, Any] = {}
+        crop = self._extract_crop(lower)
+        if crop:
+            slots["crop"] = crop
+        number = self._extract_number(lower)
+        if number is not None:
+            slots["number"] = number
+        return intent, confidence, slots
+
+    def _code_switch(self, text: str, intent: str) -> str:
+        if not text:
+            return text
+
+        prefixes = {
+            "open_qa": "Mereboa wo",
+            "cancel": "Yoo",
+            "sell": "Mereboa wo",
+            "sell_produce": "Mereboa wo",
+            "sell_produce_flow": "Yoo",
+            "sell_produce_complete": "Awie",
+            "check_market": "Hwehwɛ gua",
+            "find_transport": "Merehwehwɛ",
+            "open_map": "Hwɛ map no",
+            "open_profile": "Wo profile",
+            "open_settings": "Nhyehyɛe",
+            "go_home": "San kɔ fie",
+            "greeting": "Akwaaba",
+            "empty": "Mesrɛ wo",
+            "fallback": "Mete wo",
+        }
+        prefix = prefixes.get(intent)
+        if prefix and not text.lower().startswith(prefix.lower()):
+            return f"{prefix} {text}"
+        return text
+
     def _extract_crop(self, text: str) -> str | None:
         lower = text.lower()
         for alias, canonical in sorted(
@@ -112,7 +201,15 @@ class KofiConversationEngine:
 
     def _extract_number(self, text: str) -> int | None:
         match = re.search(r"\b(\d+)\b", text)
-        return int(match.group(1)) if match else None
+        if match:
+            return int(match.group(1))
+        lower = text.lower()
+        for word, number in sorted(
+            self.TWI_NUMBER_WORDS.items(), key=lambda item: len(item[0]), reverse=True
+        ):
+            if re.search(rf"\b{re.escape(word)}\b", lower):
+                return number
+        return None
 
     def _record_turn(self, session_id: str, role: str, text: str) -> None:
         history = self._sessions.setdefault(session_id, [])
@@ -130,6 +227,8 @@ class KofiConversationEngine:
         slots: dict[str, Any] | None = None,
         expects_followup: bool = False,
     ) -> AIActionResponse:
+        if language == "en-GH":
+            text = self._code_switch(text, intent)
         self._record_turn(session_id, "assistant", text)
         return AIActionResponse(
             spoken_reply=text,
@@ -162,7 +261,8 @@ class KofiConversationEngine:
         system_prompt = (
             "You are Kofi, a helpful Ghanaian farming and market voice assistant "
             "for users who may not read or write. Keep your answer under two short, "
-            "clear spoken sentences. "
+            "clear spoken sentences. For Ghanaian English, naturally mix in short "
+            "Asante Twi phrases such as 'Mereboa wo', 'Yoo', or 'Medaase'. "
             + (
                 "Respond in natural Asante Twi."
                 if language == "tw"

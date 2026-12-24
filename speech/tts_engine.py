@@ -56,6 +56,32 @@ def _int_to_twi(number: int) -> str:
 class KasaTTSEngine:
     """Standalone 16 kHz Text-to-Speech engine."""
 
+    GHANA_ACCENT_LEXICON = {
+        "market": "maakɛt",
+        "transport": "transpot",
+        "tomato": "tomato",
+        "tomatoes": "tomatos",
+        "camera": "kamera",
+        "camera": "kamera",
+        "settings": "setings",
+        "profile": "profael",
+        "welcome": "akwaaba",
+        "hello": "akwaaba",
+        "price": "praes",
+        "prices": "praes",
+        "cedis": "sidis",
+        "ghana": "gaana",
+        "tomato": "tomato",
+        "computer": "komputa",
+        "location": "lokeshon",
+        "screen": "skreen",
+        "account": "akaunt",
+        "opening": "ɔpening",
+        "selling": "sɛling",
+        "home": "fie",
+        "back": "bak",
+    }
+
     def __init__(self, repo_id: str | None = None) -> None:
         self.repo_id = repo_id or os.getenv(
             "KASA_TTS_REPO", "Johannes2020/kasaTTS-mobile"
@@ -102,7 +128,12 @@ class KasaTTSEngine:
         cleaned = (text or "").strip().lower()
         cleaned = cleaned.replace("gh₵", "cedis ").replace("₵", "cedis ")
         cleaned = re.sub(r"\bgharvest\b", "ji harvest", cleaned)
-        cleaned = re.sub(r"\bprofile\b", "profael", cleaned)
+        for english, twi_bent in self.GHANA_ACCENT_LEXICON.items():
+            cleaned = re.sub(
+                rf"\b{re.escape(english)}\b",
+                twi_bent,
+                cleaned,
+            )
         cleaned = re.sub(
             r"\b(\d+)\b", lambda match: _int_to_twi(int(match.group(1))), cleaned
         )
