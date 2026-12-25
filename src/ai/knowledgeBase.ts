@@ -701,3 +701,62 @@ export function searchKnowledge(
 
   return { entry: bestDoc.entry, score: bestScore };
 }
+
+export function getKnowledgeById(id: string): KnowledgeEntry | null {
+  return ENTRIES.find((e) => e.id === id) ?? null;
+}
+
+/**
+ * Find nearest plausible knowledge topics for noisy/misspelled queries so Kofi
+ * can speak selectable options via TTS when confidence is moderate.
+ */
+export function suggestKnowledgeTopics(
+  query: string,
+  limit = 3,
+): KnowledgeMatch[] {
+  const rawTokens = tokenize(query, true);
+  if (rawTokens.length === 0) return [];
+
+  const queryCrop = extractCrop(query);
+  const expanded = expandTokens(rawTokens);
+  const searchTerms = new Set(expanded);
+
+  for (const tok of rawTokens) {
+    if (tok.length < 4 || STOPWORDS.has(tok) || DOC_FREQ.has(tok)) continue;
+    for (const vocab of ALL_VOCAB) {
+      if (vocab.length >= 4 && fuzzyMatchToken(tok, vocab, vocab.length >= 7 ? 2 : 1)) {
+        searchTerms.add(vocab);
+      }
+    }
+  }
+
+  const k1 = 1.4;
+  const b = 0.65;
+  const matches: KnowledgeMatch[] = [];
+
+  for (const doc of DOC_TERMS) {
+    let score = 0;
+    let hits = 0;
+    for (const term of searchTerms) {
+      const tf = doc.termFreq.get(term) ?? 0;
+      if (tf === 0) continue;
+      const idf = bm25Idf(term);
+      const denom = tf + k1 * (1 - b + b * (doc.length / AVG_DOC_LEN));
+      score += idf * ((tf * (k1 + 1)) / denom);
+      if (doc.keywordSet.has(term)) hits += 1;
+    }
+    if (queryCrop && doc.entry.crop) {
+      if (doc.entry.crop.toLowerCase() === queryCrop.toLowerCase()) {
+        score *= 1.35;
+      } else {
+        score *= 0.4;
+      }
+    }
+    if (hits >= 1 && score >= 1.1) {
+      matches.push({ entry: doc.entry, score });
+    }
+  }
+
+  return matches.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+

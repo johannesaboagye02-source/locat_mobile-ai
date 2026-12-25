@@ -5,6 +5,13 @@
  * detection, and speech-act (execute vs. answer) scoring.
  */
 
+import {
+  type CandidateItem,
+  buildCandidateSpans,
+  computeWordSimilarity,
+  rankClosestMatches,
+} from "./fuzzy.js";
+
 export interface ExtractedSlots {
   crop?: string;
   quantity?: number;
@@ -431,6 +438,34 @@ export const CROP_MAP: Record<string, string> = {
   avocados: "Avocado",
   pear: "Avocado",
   paya: "Avocado",
+  // Additional phonetic / ASR variants
+  tomayto: "Tomato",
+  tumato: "Tomato",
+  ntusi: "Tomato",
+  mayze: "Maize",
+  meiz: "Maize",
+  mays: "Maize",
+  abro: "Maize",
+  yarm: "Yam",
+  bayre: "Yam",
+  kasava: "Cassava",
+  kassava: "Cassava",
+  banche: "Cassava",
+  banchi: "Cassava",
+  planten: "Plantain",
+  bode: "Plantain",
+  bordeh: "Plantain",
+  peppa: "Pepper",
+  ginga: "Ginger",
+  jinga: "Ginger",
+  cabage: "Cabbage",
+  kabage: "Cabbage",
+  cabbaje: "Cabbage",
+  pinaple: "Pineapple",
+  pineaple: "Pineapple",
+  melun: "Watermelon",
+  soya_bean: "Soybean",
+  milet: "Millet",
 };
 
 const SORTED_CROP_ENTRIES = Object.entries(CROP_MAP).sort(
@@ -441,11 +476,20 @@ const FUZZY_CROP_CANDIDATES = SORTED_CROP_ENTRIES.filter(
   ([alias]) => alias.length >= 5 && !alias.includes(" "),
 );
 
+const NON_CROP_FUZZY_WORDS = new Set([
+  "plant", "plants", "planting", "planted", "planter", "water", "sweet", "fresh",
+  "grain", "green", "brown", "black", "white", "yield", "field", "market", "price",
+  "prices", "harvest", "season", "months", "april", "march", "about", "today",
+  "money", "check", "where", "which", "would", "could", "should", "leaves", "leave",
+  "roots", "stems", "fruit", "fruits", "spots", "worms", "pests", "scams", "notes",
+  "sales", "costs", "spent", "total", "acres", "bags", "crates", "kilos", "hours",
+]);
+
 export function extractCrop(text: string): string | null {
   const lower = (text || "").toLowerCase();
   const folded = normalizeText(text, true);
 
-  // Exact match (original and folded)
+  // 1. Exact match (original and folded)
   for (const [alias, canonical] of SORTED_CROP_ENTRIES) {
     if (
       hasUnicodeWordMatch(lower, alias) ||
@@ -455,43 +499,120 @@ export function extractCrop(text: string): string | null {
     }
   }
 
-  // Fuzzy match for ASR/typing typos on words >= 5 chars
-  const nonCropFuzzyWords = new Set([
-    "plant",
-    "plants",
-    "planting",
-    "planted",
-    "planter",
-    "water",
-    "sweet",
-    "fresh",
-    "grain",
-    "green",
-    "brown",
-    "black",
-    "white",
-    "yield",
-    "field",
-    "market",
-    "price",
-    "prices",
-    "harvest",
-    "season",
-    "months",
-    "april",
-    "march",
-  ]);
-  const tokens = tokenize(text, true);
-  for (const token of tokens) {
-    if (token.length < 5 || nonCropFuzzyWords.has(token)) continue;
-    for (const [alias, canonical] of FUZZY_CROP_CANDIDATES) {
-      const foldedAlias = normalizeText(alias, true);
-      if (fuzzyMatchToken(token, foldedAlias, foldedAlias.length >= 7 ? 2 : 1)) {
+  // 2. Merged-span exact check ("to mato" -> "tomato", "sweet potato" -> "sweetpotato")
+  const spans = buildCandidateSpans(text).filter(
+    (s) => s.length >= 4 && !NON_CROP_FUZZY_WORDS.has(s),
+  );
+  for (const span of spans) {
+    for (const [alias, canonical] of SORTED_CROP_ENTRIES) {
+      const normAlias = normalizeText(alias, true).replace(/\s+/g, "");
+      if (span === normAlias) {
         return canonical;
       }
     }
   }
-  return null;
+
+  // 3. Phonetic + trigram + edit-distance fuzzy match (high confidence >= 0.77)
+  let bestCanonical: string | null = null;
+  let bestScore = 0;
+  for (const span of spans) {
+    if (span.length < 4) continue;
+    for (const [alias, canonical] of FUZZY_CROP_CANDIDATES) {
+      const normAlias = normalizeText(alias, true).replace(/\s+/g, "");
+      const score = computeWordSimilarity(span, normAlias);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCanonical = canonical;
+      }
+    }
+  }
+  return bestScore >= 0.77 ? bestCanonical : null;
+}
+
+export interface CommandCandidate {
+  intent: string;
+  navTarget: string | null;
+  labelEn: string;
+  labelTw: string;
+}
+
+const COMMAND_CATALOG: CandidateItem<CommandCandidate>[] = [
+  {
+    id: "market",
+    label: "Check Market Prices",
+    aliases: ["market", "maket", "maaket", "markit", "price", "prices", "prise", "gua", "guwa", "boo", "buyers", "howmuch"],
+    payload: { intent: "check_market", navTarget: "market", labelEn: "Check Market prices", labelTw: "Bue Market (gua boɔ)" },
+    priority: 2,
+  },
+  {
+    id: "sell",
+    label: "Sell Produce",
+    aliases: ["sell", "sel", "cell", "saal", "listing", "listproduce", "publish", "ton", "meton", "tɔn", "metɔn"],
+    payload: { intent: "sell_produce", navTarget: "sell", labelEn: "Sell Produce", labelTw: "Tɔn nnɔbae (Sell)" },
+    priority: 2,
+  },
+  {
+    id: "transport",
+    label: "Find Transport / Riders",
+    aliases: ["transport", "transpot", "transprt", "truck", "truk", "rider", "lorry", "lori", "lore", "lɔre", "okada", "okadda", "aboboyaa", "aboboya", "delivery", "ride"],
+    payload: { intent: "find_transport", navTarget: "transport", labelEn: "Find Transport or Riders", labelTw: "Hwehwɛ lɔre (Transport)" },
+    priority: 2,
+  },
+  {
+    id: "map",
+    label: "Open Map",
+    aliases: ["map", "location", "lokeshon", "whereami", "position", "asasemfonyin"],
+    payload: { intent: "open_map", navTarget: "map", labelEn: "Open Map", labelTw: "Bue Map" },
+    priority: 1,
+  },
+  {
+    id: "profile",
+    label: "Open Profile",
+    aliases: ["profile", "profail", "profael", "account", "akaunt", "details"],
+    payload: { intent: "open_profile", navTarget: "profile", labelEn: "Open Profile", labelTw: "Bue Profile" },
+    priority: 1,
+  },
+  {
+    id: "settings",
+    label: "Open Settings",
+    aliases: ["settings", "seting", "setings", "siting", "options", "preferences", "nhyehye", "nhyehyee"],
+    payload: { intent: "open_settings", navTarget: "settings", labelEn: "Open Settings", labelTw: "Bue Settings" },
+    priority: 1,
+  },
+  {
+    id: "home",
+    label: "Go Home",
+    aliases: ["home", "fie", "dashboard", "dashbord", "mainscreen"],
+    payload: { intent: "go_home", navTarget: "home", labelEn: "Go to Home", labelTw: "San kɔ fie (Home)" },
+    priority: 1,
+  },
+];
+
+let CACHED_CROP_CATALOG: CandidateItem<string>[] | null = null;
+
+function getCropCatalog(): CandidateItem<string>[] {
+  if (CACHED_CROP_CATALOG) return CACHED_CROP_CATALOG;
+  const grouped = new Map<string, string[]>();
+  for (const [alias, canonical] of Object.entries(CROP_MAP)) {
+    const arr = grouped.get(canonical) ?? [];
+    arr.push(alias);
+    grouped.set(canonical, arr);
+  }
+  CACHED_CROP_CATALOG = Array.from(grouped.entries()).map(([canonical, aliases]) => ({
+    id: canonical.toLowerCase(),
+    label: canonical,
+    aliases,
+    payload: canonical,
+  }));
+  return CACHED_CROP_CATALOG;
+}
+
+export function suggestCommands(text: string, limit = 3, minScore = 0.56) {
+  return rankClosestMatches(text, COMMAND_CATALOG, { minScore, limit });
+}
+
+export function suggestCrops(text: string, limit = 3, minScore = 0.58) {
+  return rankClosestMatches(text, getCropCatalog(), { minScore, limit });
 }
 
 const UNIT_ALIASES: Record<string, string> = {
@@ -799,7 +920,7 @@ export function classifySpeechAct(text: string): SpeechAct {
   }
   if (execHit) return "execute";
 
-  // Bare "how much" with crop or market keyword executes market check
+  // Bare short utterance with exact or fuzzy/merged navigation target executes directly
   if (
     /\b(?:market|gua|price|prices|sell|tɔn|ton|transport|truck|rider|lorry|lɔre|okada|aboboyaa|map|profile|settings|home|fie)\b/iu.test(
       folded,
@@ -807,6 +928,14 @@ export function classifySpeechAct(text: string): SpeechAct {
     raw.split(/\s+/).length <= 5
   ) {
     return "execute";
+  }
+
+  // Catch misspelled or split single commands (e.g. "maket", "ma ket", "trans pot", "a bo boyaa", "guwa")
+  if (!questionHit && raw.split(/\s+/).length <= 4) {
+    const cmdHits = suggestCommands(raw, 1, 0.82);
+    if (cmdHits.length > 0) {
+      return "execute";
+    }
   }
 
   return "answer";

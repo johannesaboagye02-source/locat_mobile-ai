@@ -1,9 +1,20 @@
 import type { MarketplaceAdapter } from "../integrations/gharvest/marketplace.js";
 import { tryAnswerCalendar } from "./calendar.js";
 import { tryCalculate } from "./calculator.js";
+import {
+  blendEnGhReply,
+  blendTwiReply,
+  formatOptionsForTTS,
+  getSearchingAlert,
+  prepareForTTS,
+} from "./codeSwitch.js";
 import { tryDiagnose } from "./diagnostics.js";
 import { LocalFarmNotebook } from "./farmTools.js";
-import { searchKnowledge } from "./knowledgeBase.js";
+import {
+  getKnowledgeById,
+  searchKnowledge,
+  suggestKnowledgeTopics,
+} from "./knowledgeBase.js";
 import {
   CROP_MAP,
   classifySpeechAct,
@@ -14,6 +25,8 @@ import {
   hasNegationBefore,
   hasUnicodeWordMatch,
   normalizeText,
+  suggestCommands,
+  suggestCrops,
   tokenize,
 } from "./nlp.js";
 import { createToolRegistry } from "./tools/defaults.js";
@@ -55,6 +68,22 @@ interface SessionMemory {
   navStack: string[];
   lastCrop?: string;
   lastAssistantReply?: string;
+}
+
+interface ClarificationOption {
+  index: number;
+  label: string;
+  kind: "command" | "sell_crop" | "market_crop" | "knowledge";
+  intent?: string;
+  navTarget?: string | null;
+  crop?: string;
+  knowledgeId?: string;
+}
+
+interface PendingClarification {
+  options: ClarificationOption[];
+  language: string;
+  forSellFlowCrop?: boolean;
 }
 
 export interface KofiConversationEngineOptions {
@@ -208,6 +237,7 @@ export class KofiConversationEngine {
   private readonly sessions = new Map<string, ConversationTurn[]>();
   private readonly pendingFlow = new Map<string, PendingFlow>();
   private readonly memory = new Map<string, SessionMemory>();
+  private readonly pendingClarification = new Map<string, PendingClarification>();
   private readonly notebook = new LocalFarmNotebook();
 
   constructor(options: KofiConversationEngineOptions = {}) {
@@ -300,11 +330,15 @@ export class KofiConversationEngine {
 
   private codeSwitch(text: string, intent: string): string {
     if (!text) return text;
-    const prefix = KofiConversationEngine.CODE_SWITCH_PREFIXES[intent];
-    if (prefix && !text.toLowerCase().startsWith(prefix.toLowerCase())) {
-      return `${prefix} ${text}`;
-    }
-    return text;
+    return blendEnGhReply(text, intent);
+  }
+
+  /**
+   * Return a short blended Twi-English waiting alert suitable for immediate TTS
+   * playback when a slower ASR/LLM/search turn is still in progress.
+   */
+  getSearchingAlert(language = "tw"): string {
+    return prepareForTTS(getSearchingAlert(language));
   }
 
   private recordTurn(sessionId: string, role: string, text: string): void {
@@ -328,7 +362,10 @@ export class KofiConversationEngine {
     slots: Record<string, unknown> = {},
     expectsFollowup = false,
   ): AIActionResponse {
-    const finalText = language === "en-GH" ? this.codeSwitch(text, intent) : text;
+    const finalText =
+      language === "en-GH"
+        ? this.codeSwitch(text, intent)
+        : blendTwiReply(text);
     this.recordTurn(sessionId, "assistant", finalText);
 
     const mem = this.getMemory(sessionId);
@@ -363,6 +400,7 @@ export class KofiConversationEngine {
     this.sessions.delete(sessionId);
     this.pendingFlow.delete(sessionId);
     this.memory.delete(sessionId);
+    this.pendingClarification.delete(sessionId);
     this.notebook.clearSession(sessionId);
   }
 
@@ -651,10 +689,111 @@ export class KofiConversationEngine {
     // 1. Standalone cancel / reset (never hijacks "how to stop pests" or "don't stop")
     if (this.isStandaloneCancel(cleaned)) {
       this.pendingFlow.delete(sessionId);
+      this.pendingClarification.delete(sessionId);
       const replyText = isTwi
         ? "Yoo, magyae. Ka biribi foforɔ a wopɛ."
         : "Okay, cancelled. Tell me what you want to do next.";
       return this.reply(sessionId, replyText, language, "cancel");
+    }
+
+    // 1b. Resolve pending clarification option selection ("1", "2", "first", "baako", "yes", "no")
+    const pendingOpt = this.pendingClarification.get(sessionId);
+    if (pendingOpt) {
+      const selected = this.resolveOptionChoice(cleaned, pendingOpt.options);
+      if (selected === "reject") {
+        this.pendingClarification.delete(sessionId);
+        const msg = isTwi
+          ? "Yoo, mepa wo kyɛw. San ka nea wopɛ wɔ kwan foforɔ so."
+          : "Okay, my mistake. Please tell me again what you would like to do.";
+        return this.reply(sessionId, msg, pendingOpt.language, "cancel");
+      }
+      if (selected) {
+        this.pendingClarification.delete(sessionId);
+        const activeLang = pendingOpt.language;
+        const activeTwi = activeLang === "tw";
+        if (selected.kind === "command" && selected.intent) {
+          if (selected.intent === "sell_produce") {
+            const newFlow: PendingFlow = {
+              step: "ask_crop",
+              language: activeLang,
+              crop: selected.crop,
+            };
+            this.pendingFlow.set(sessionId, newFlow);
+            return this.advanceSellFlow(sessionId, newFlow, activeLang, true);
+          }
+          const cmdReply =
+            selected.intent === "check_market"
+              ? activeTwi
+                ? `Merebue Market no so ma woahwɛ ${selected.crop || "nnɔbae"} prices seesei.`
+                : `Opening the market so you can check ${selected.crop || "crop"} prices.`
+              : selected.intent === "find_transport"
+                ? activeTwi
+                  ? "Merebue Transport faako ama woanya lɔre anaa okada."
+                  : "Opening transport so we can find a truck or rider near you."
+                : selected.intent === "open_map"
+                  ? activeTwi
+                    ? "Merebue Map no so ama woahwɛ baabi a wowɔ."
+                    : "Opening the map to show your location."
+                  : selected.intent === "open_profile"
+                    ? activeTwi
+                      ? "Merebue wo Profile ne wo din ho nsɛm."
+                      : "Opening your profile."
+                    : selected.intent === "open_settings"
+                      ? activeTwi
+                        ? "Merebue Settings (nhyehyɛe) no."
+                        : "Opening your settings."
+                      : activeTwi
+                        ? "Meresan akɔ fie (Home)."
+                        : "Going back to Home.";
+          return this.reply(
+            sessionId,
+            cmdReply,
+            activeLang,
+            selected.intent,
+            selected.navTarget ?? null,
+            selected.crop ? { crop: selected.crop } : {},
+          );
+        }
+        if (selected.kind === "market_crop" && selected.crop) {
+          const msg = activeTwi
+            ? `Merebue Market no so ma woahwɛ ${selected.crop} prices.`
+            : `Opening the market so you can check ${selected.crop} prices.`;
+          return this.reply(
+            sessionId,
+            msg,
+            activeLang,
+            "check_market",
+            "market",
+            { crop: selected.crop },
+          );
+        }
+        if (selected.kind === "sell_crop" && selected.crop) {
+          const existingFlow = this.pendingFlow.get(sessionId);
+          const flowObj: PendingFlow = existingFlow ?? {
+            step: "ask_quantity",
+            language: activeLang,
+          };
+          flowObj.crop = selected.crop;
+          this.pendingFlow.set(sessionId, flowObj);
+          return this.advanceSellFlow(sessionId, flowObj, activeLang, !existingFlow);
+        }
+        if (selected.kind === "knowledge" && selected.knowledgeId) {
+          const entry = getKnowledgeById(selected.knowledgeId);
+          if (entry) {
+            return this.reply(
+              sessionId,
+              activeTwi ? entry.tw : entry.en,
+              activeLang,
+              "open_qa",
+              null,
+              { topic: entry.topic, ...(entry.crop ? { crop: entry.crop } : {}) },
+            );
+          }
+        }
+      } else {
+        // User spoke a fresh utterance instead of picking a number; clear stale options and re-evaluate
+        this.pendingClarification.delete(sessionId);
+      }
     }
 
     // 2. Active guided selling flow handling (with mid-flow QA, editing & confirmation)
@@ -813,6 +952,35 @@ export class KofiConversationEngine {
 
       if (flow.step === "ask_crop") {
         const extracted = extractSellSlots(cleaned);
+        if (!extracted.crop) {
+          const cropSuggestions = suggestCrops(cleaned, 3, 0.56);
+          if (cropSuggestions.length > 0 && cropSuggestions[0].score < 0.88) {
+            const options: ClarificationOption[] = cropSuggestions.map((m, idx) => ({
+              index: idx + 1,
+              label: m.item.label,
+              kind: "sell_crop",
+              crop: m.item.payload,
+            }));
+            this.pendingClarification.set(sessionId, {
+              options,
+              language,
+              forSellFlowCrop: true,
+            });
+            const prompt = formatOptionsForTTS(options, language, cleaned);
+            return this.reply(
+              sessionId,
+              prompt,
+              language,
+              "clarify_options",
+              "sell",
+              {
+                options: options.map((o) => o.label),
+                heard: cleaned,
+              },
+              true,
+            );
+          }
+        }
         flow.crop =
           extracted.crop ||
           cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase());
@@ -1205,10 +1373,175 @@ export class KofiConversationEngine {
       );
     }
 
+    // 13b. High-sensitivity ASR / typo recovery -> auto-run high confidence or propose TTS options!
+    const cmdMatches = suggestCommands(cleaned, 3, 0.56);
+    const cropMatches = suggestCrops(cleaned, 2, 0.58);
+    const topicMatches = suggestKnowledgeTopics(cleaned, 2);
+
+    // If single command is very high confidence (e.g., "ma ket", "trans pot", "set tings") with clear lead
+    if (
+      cmdMatches.length > 0 &&
+      cmdMatches[0].score >= 0.84 &&
+      (cmdMatches.length === 1 || cmdMatches[0].score - cmdMatches[1].score >= 0.1)
+    ) {
+      const top = cmdMatches[0].item.payload;
+      const topCrop = crop ?? (cropMatches[0]?.score >= 0.78 ? cropMatches[0].item.payload : undefined);
+      if (top.intent === "sell_produce") {
+        const extracted = extractSellSlots(cleaned);
+        const newFlow: PendingFlow = {
+          step: "ask_crop",
+          language,
+          crop: extracted.crop ?? topCrop,
+          quantity: extracted.quantity,
+          price: extracted.price,
+          unit: extracted.unit,
+        };
+        this.pendingFlow.set(sessionId, newFlow);
+        return this.advanceSellFlow(sessionId, newFlow, language, true);
+      }
+      const autoReply =
+        top.intent === "check_market"
+          ? isTwi
+            ? `Merebue Market no so ma woahwɛ ${topCrop || "nnɔbae"} prices.`
+            : `Opening the market so you can check ${topCrop || "crop"} prices.`
+          : top.intent === "find_transport"
+            ? isTwi
+              ? "Merebue Transport faako ama woanya lɔre anaa okada."
+              : "Opening transport so we can find a truck or rider near you."
+            : top.intent === "open_map"
+              ? isTwi
+                ? "Merebue Map no so."
+                : "Opening the map to show your location."
+              : top.intent === "open_profile"
+                ? isTwi
+                  ? "Merebue wo Profile."
+                  : "Opening your profile."
+                : top.intent === "open_settings"
+                  ? isTwi
+                    ? "Merebue Settings (nhyehyɛe) no."
+                    : "Opening your settings."
+                  : isTwi
+                    ? "Meresan akɔ fie (Home)."
+                    : "Going back to Home.";
+      return this.reply(
+        sessionId,
+        autoReply,
+        language,
+        top.intent,
+        top.navTarget,
+        topCrop ? { crop: topCrop } : {},
+      );
+    }
+
+    // Build up to 3 blended selectable options for TTS confirmation
+    const proposed: ClarificationOption[] = [];
+    const seenLabels = new Set<string>();
+    const addOption = (opt: Omit<ClarificationOption, "index">): void => {
+      const key = opt.label.toLowerCase();
+      if (seenLabels.has(key) || proposed.length >= 3) return;
+      seenLabels.add(key);
+      proposed.push({ ...opt, index: proposed.length + 1 });
+    };
+
+    for (const cm of cmdMatches) {
+      addOption({
+        label: isTwi ? cm.item.payload.labelTw : cm.item.payload.labelEn,
+        kind: "command",
+        intent: cm.item.payload.intent,
+        navTarget: cm.item.payload.navTarget,
+        crop: crop ?? undefined,
+      });
+    }
+    for (const cr of cropMatches) {
+      if (proposed.length >= 3) break;
+      addOption({
+        label: isTwi
+          ? `Hwɛ ${cr.item.label} prices wɔ Market`
+          : `Check ${cr.item.label} prices`,
+        kind: "market_crop",
+        crop: cr.item.payload,
+      });
+      if (proposed.length < 3 && cmdMatches.length === 0) {
+        addOption({
+          label: isTwi ? `Tɔn ${cr.item.label} (Sell)` : `Sell ${cr.item.label}`,
+          kind: "sell_crop",
+          crop: cr.item.payload,
+        });
+      }
+    }
+    for (const tm of topicMatches) {
+      if (proposed.length >= 3) break;
+      if (tm.score >= 1.8) {
+        const prettyTopic = tm.entry.topic.replace(/_/g, " ");
+        addOption({
+          label: isTwi ? `Bisa ${prettyTopic}` : `Help with ${prettyTopic}`,
+          kind: "knowledge",
+          knowledgeId: tm.entry.id,
+        });
+      }
+    }
+
+    if (proposed.length > 0) {
+      this.pendingClarification.set(sessionId, {
+        options: proposed,
+        language,
+      });
+      const prompt = formatOptionsForTTS(proposed, language, cleaned);
+      return this.reply(
+        sessionId,
+        prompt,
+        language,
+        "clarify_options",
+        null,
+        {
+          options: proposed.map((o) => o.label),
+          heard: cleaned,
+        },
+        true,
+      );
+    }
+
     // 14. Honest fallback when neither a clear action nor verified local answer exists
     const replyText = isTwi
-      ? "Mete wo. Ka sɛ bue gua, tɔn nnɔbae, hwehwɛ lɔre, anaa kɔ fie. Wobɛtumi nso abisa afuo ho nsɛm anaa akonta."
-      : "I am listening. You can say open market, sell crops, find transport, or go home. You can also ask me farming questions or calculations.";
+      ? "Mete wo. Ka sɛ bue Market, tɔn nnɔbae, hwehwɛ lɔre, anaa kɔ fie. Wobɛtumi nso abisa afuo ho nsɛm anaa calculations."
+      : "I am listening. You can say open market, sell crops, find transport, or go home—anaa ask me farming questions or calculations.";
     return this.reply(sessionId, replyText, language, "fallback");
+  }
+
+  private resolveOptionChoice(
+    text: string,
+    options: ClarificationOption[],
+  ): ClarificationOption | "reject" | null {
+    const normalized = text.toLowerCase().replace(/[.!?,']/g, "").trim();
+    if (/^(?:no|nope|none|neither|daabi|cancel|gyae)$/.test(normalized)) {
+      return "reject";
+    }
+    if (
+      options.length === 1 &&
+      /^(?:yes|yeah|yep|ok|okay|sure|correct|aane|yoo|yɛ)$/.test(normalized)
+    ) {
+      return options[0];
+    }
+    const digit = normalized.match(/^(?:option\s+|number\s+|#\s*)?([1-3])$/);
+    if (digit) {
+      const idx = Number.parseInt(digit[1], 10);
+      return options.find((o) => o.index === idx) ?? null;
+    }
+    if (/^(?:first|one|baako|1st|the first(?: one)?)$/.test(normalized)) {
+      return options[0] ?? null;
+    }
+    if (/^(?:second|two|mmienu|2nd|the second(?: one)?)$/.test(normalized)) {
+      return options[1] ?? null;
+    }
+    if (/^(?:third|three|mmiɛnsa|mmiensa|3rd|the third(?: one)?)$/.test(normalized)) {
+      return options[2] ?? null;
+    }
+    // Check if user repeated the option's label or crop name
+    for (const opt of options) {
+      if (opt.crop && normalizeText(text, true).includes(opt.crop.toLowerCase())) {
+        return opt;
+      }
+    }
+    return null;
   }
 }
