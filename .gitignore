@@ -1,4 +1,10 @@
 __pycache__/
 *.py[cod]
 *.wav
-/models/kasaASR-mobile/
+/models/
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+npm-debug.log*

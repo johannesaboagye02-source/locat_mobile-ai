@@ -743,6 +743,7 @@
       state.thinking = true;
       state.turnComplete = false;
       updateMicButton();
+      let chatSucceeded = false;
 
       try {
         const chatResponse = await fetch("/api/v1/chat", {
@@ -756,6 +757,7 @@
         });
         const action = await chatResponse.json();
         if (!chatResponse.ok) throw new Error(action.detail || "Chat request failed.");
+        chatSucceeded = true;
         addLog(`Kofi: ${action.reply}`, "msg-ai");
         if (action.nav_target) switchScreen(action.nav_target, action.slots || {});
 
@@ -771,7 +773,10 @@
         if (!state.playing) playNextChunk();
       } catch (error) {
         state.turnComplete = true;
-        addLog(`Request failed: ${error.message || error}`, "msg-sys");
+        const message = chatSucceeded
+          ? `Reply/navigation worked, but audio is unavailable: ${error.message || error}`
+          : `Request failed: ${error.message || error}`;
+        addLog(message, "msg-sys");
       } finally {
         state.thinking = false;
         elements.sendBtn.disabled = false;

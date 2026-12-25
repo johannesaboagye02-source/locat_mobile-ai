@@ -1,54 +1,48 @@
 # locat_mobile-ai
 
-## Voice assistant modules
+Kofi is a Node.js/TypeScript voice-navigation demo with a local conversation
+engine, an Express API, a Python speech worker, and a browser test UI.
 
-The project keeps speech recognition, speech synthesis, and conversation/navigation
-in separate packages:
+## Run locally
 
-- `speech.KasaASREngine` transcribes audio bytes.
-- `speech.KasaTTSEngine` synthesizes 16 kHz WAV audio.
-- `ai.KofiConversationEngine` returns spoken replies and structured navigation
-  actions. Navigation and guided selling work without an LLM.
+Install the JavaScript and Python dependencies:
 
-Install the Python dependencies with `pip install -r requirements.txt`. The
-conversation engine has no built-in language model. To connect a model you
-build locally, pass an in-process `llm_fn` adapter to
-`KofiConversationEngine`; without one, navigation and guided flows remain
-offline and open-ended questions use a simple fallback.
+```sh
+npm install
+python3 -m pip install -r requirements-speech.txt
+cp .env.example .env
+npm run build
+npm run dev
+```
 
-Run `python -m unittest tests.test_conversation_engine` for the AI module tests.
-Run `python app.py` to warm up the speech models and exercise the AI → TTS → ASR
-flow; the first run downloads the configured faster-whisper ASR model (defaults
-to `small`) and TTS model checkpoint. Set `KASA_ASR_MODEL` to choose another
-faster-whisper model size. English-Ghana requests are decoded as English; Twi
-uses automatic language detection because Whisper has no explicit Akan/Twi
-language code, so Twi recognition remains best-effort. ASR does not use a
-domain-word prompt because it caused the model to echo suggested words that
-were not spoken. Twi is the default
-language for the browser, API requests, ASR hints and Kofi's replies; Ghanaian
-English remains selectable.
+The server listens on port `3000` by default. Set `PORT` to use another port.
+Open `http://localhost:3000/` for the tester. Microphone access requires
+localhost or HTTPS. For manually controlled recording, open
+`http://localhost:3000/?pushToTalk=1`.
 
-Run the HTTP and WebSocket server locally with
-`uvicorn server:app --host 127.0.0.1 --port 8000`.
-Set `WARMUP_ON_START=false` to defer model loading until the first request. Configure
-browser origins with `CORS_ORIGINS` as a comma-separated list; this server does not
-include authentication, so bind to `0.0.0.0` only on a trusted network.
+The Node server starts the Python speech worker automatically. On first startup,
+the worker downloads the configured ASR and TTS models from Hugging Face and
+caches them outside the repository. The ASR model defaults to
+`JOHANNES02/kasaASR-mobile-tiny`; the TTS model defaults to
+`Johannes2020/kasaTTS-mobile`. Set `KASA_ASR_REPO` or `KASA_TTS_REPO` to choose
+different model IDs. If Python is not on `PATH` as `python3`, set
+`PYTHON_EXECUTABLE` to its absolute path.
 
-The REST routes are `POST /api/v1/chat`, `POST /api/v1/voice`, and `GET /health`.
-For `/ws/live-voice`, send JSON messages with `type: "config"`, `"audio_turn"`,
-`"interrupt"`, or `"ping"`; the server responds with transcript/action events,
-sentence-sized WAV `audio_chunk` events, and `turn_complete`. Open
-`http://127.0.0.1:8000/` for the microphone-based browser tester; microphone access
-requires HTTPS or localhost. It switches demo screens on `ai_action` and includes a
-text-to-chat/TTS fallback.
+Set `WARMUP_ON_START=false` to defer downloading/loading models until a speech
+request. `GET /health` reports whether the worker is available and whether each
+model is loaded.
 
-The guided selling flow asks for explicit confirmation before requesting the
-`publish_produce_listing` tool. Its default GHarvest marketplace adapter is
-unavailable, so Kofi reports that nothing was published. Inject a real
-`MarketplaceAdapter` only after connecting and verifying the platform API.
+Use `npm start` after `npm run build` to run the compiled server. `npm run lint`
+performs a TypeScript check. Run the Python tests with
+`python3 -m unittest discover -s tests`.
 
-For manual microphone testing, open the tester with `?pushToTalk=1`; tap to start
-recording and tap again to send, with a 20-second limit. Set `ASR_DEBUG_AUDIO=true`
-to log decoded duration, peak, RMS, and transcript, and save the latest WebSocket
-audio turn under `/tmp/last_browser_turn.<format>`. Debug audio saving is disabled
-by default because recordings can contain sensitive speech.
+## API
+
+- `GET /health` — application and speech model status.
+- `POST /api/v1/chat` — text conversation and navigation actions.
+- `POST /api/v1/tts` — speech synthesis, returning WAV audio.
+- `POST /api/v1/voice` — audio transcription, conversation, and WAV response.
+- `GET /ws/live-voice` — WebSocket events for live voice turns.
+
+Configure browser origins with `CORS_ORIGINS` as a comma-separated list. This
+server does not include authentication; expose it only on a trusted network.

@@ -1,3 +1,5 @@
+import "dotenv/config";
+
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -14,6 +16,7 @@ import {
   KofiConversationEngine,
 } from "./src/ai/conversationEngine.js";
 import { KasaASREngine } from "./src/speech/asrEngine.js";
+import { pythonSpeechWorker, SpeechWorkerError } from "./src/speech/pythonWorker.js";
 import { KasaTTSEngine } from "./src/speech/ttsEngine.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -49,7 +52,7 @@ const CONFIGURED_ORIGINS = (
 const asr = new KasaASREngine();
 const tts = new KasaTTSEngine();
 const ai = new KofiConversationEngine();
-let modelsWarmedUp = false;
+pythonSpeechWorker.start(asr.repoId, tts.repoId);
 
 function resolveUiPath(): string {
   const candidates = [
@@ -142,8 +145,12 @@ app.get("/", (_req: Request, res: Response) => {
 app.get("/health", (_req: Request, res: Response) => {
   res.json({
     status: "ok",
-    models_warmed_up: modelsWarmedUp,
+    models_warmed_up: pythonSpeechWorker.modelsWarmedUp,
     modules: ["speech.asr", "speech.tts", "ai.conversation"],
+    speech: {
+      asr: asr.status,
+      tts: tts.status,
+    },
   });
 });
 
@@ -185,29 +192,37 @@ app.post("/api/v1/chat", (req: Request, res: Response) => {
   res.json(actionPayload(action));
 });
 
-app.post("/api/v1/tts", (req: Request, res: Response) => {
-  const body = req.body as Record<string, unknown> | undefined;
-  const rawText = body?.text;
-  if (typeof rawText !== "string") {
-    res.status(422).json({ detail: "Text must be a string." });
-    return;
-  }
-  const text = rawText.trim();
-  if (!text || text.length > 2000) {
-    res.status(422).json({ detail: "Text must be between 1 and 2000 characters." });
-    return;
-  }
+app.post("/api/v1/tts", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = req.body as Record<string, unknown> | undefined;
+    const rawText = body?.text;
+    if (typeof rawText !== "string") {
+      res.status(422).json({ detail: "Text must be a string." });
+      return;
+    }
+    const text = rawText.trim();
+    if (!text || text.length > 2000) {
+      res.status(422).json({ detail: "Text must be between 1 and 2000 characters." });
+      return;
+    }
+    if (!tts.available) {
+      res.status(503).json({ detail: "Speech worker is not available yet." });
+      return;
+    }
 
-  const wavBytes = tts.synthesize(text);
-  if (wavBytes.length === 0) {
-    res.status(500).json({ detail: "TTS returned no audio." });
-    return;
-  }
+    const wavBytes = await tts.synthesize(text);
+    if (wavBytes.length === 0) {
+      res.status(500).json({ detail: "TTS returned no audio." });
+      return;
+    }
 
-  res.json({
-    audio_base64: wavBytes.toString("base64"),
-    mime_type: "audio/wav",
-  });
+    res.json({
+      audio_base64: wavBytes.toString("base64"),
+      mime_type: "audio/wav",
+    });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.post(
@@ -225,52 +240,68 @@ app.post(
       next();
     });
   },
-  (req: Request, res: Response) => {
-    const file = req.file;
-    if (!file || !file.buffer || file.buffer.length === 0) {
-      res.status(422).json({ detail: "Empty audio upload." });
-      return;
-    }
-    if (file.buffer.length > MAX_AUDIO_BYTES) {
-      res.status(413).json({ detail: "Audio upload exceeds the size limit." });
-      return;
-    }
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const file = req.file;
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        res.status(422).json({ detail: "Empty audio upload." });
+        return;
+      }
+      if (file.buffer.length > MAX_AUDIO_BYTES) {
+        res.status(413).json({ detail: "Audio upload exceeds the size limit." });
+        return;
+      }
+      if (!asr.available || !tts.available) {
+        res.status(503).json({ detail: "Speech worker is not available yet." });
+        return;
+      }
 
-    const sessionId = String(req.body?.session_id ?? "default").trim();
-    const language = String(req.body?.language ?? "tw").trim();
-    if (!sessionId || sessionId.length > 128) {
-      res.status(422).json({ detail: "Invalid session ID." });
-      return;
-    }
-    if (language !== "tw" && language !== "en-GH") {
-      res.status(422).json({ detail: "Language must be 'tw' or 'en-GH'." });
-      return;
-    }
+      const sessionId = String(req.body?.session_id ?? "default").trim();
+      const language = String(req.body?.language ?? "tw").trim();
+      if (!sessionId || sessionId.length > 128) {
+        res.status(422).json({ detail: "Invalid session ID." });
+        return;
+      }
+      if (language !== "tw" && language !== "en-GH") {
+        res.status(422).json({ detail: "Language must be 'tw' or 'en-GH'." });
+        return;
+      }
 
-    const extension = path
-      .extname(file.originalname || "turn.wav")
-      .toLowerCase()
-      .replace(/^\./, "");
-    const audioFormat = ALLOWED_AUDIO_FORMATS.has(extension) ? extension : "wav";
-    const transcript = asr.transcribe(file.buffer, `turn.${audioFormat}`, language);
-    const action = ai.respond(transcript, sessionId, language);
-    const wavBytes = tts.synthesize(action.spokenReply);
-    if (wavBytes.length === 0) {
-      res.status(500).json({ detail: "TTS returned no audio." });
-      return;
-    }
+      const extension = path
+        .extname(file.originalname || "turn.wav")
+        .toLowerCase()
+        .replace(/^\./, "");
+      const audioFormat = ALLOWED_AUDIO_FORMATS.has(extension) ? extension : "wav";
+      const transcript = await asr.transcribe(
+        file.buffer,
+        `turn.${audioFormat}`,
+        language,
+      );
+      const action = ai.respond(transcript, sessionId, language);
+      const wavBytes = await tts.synthesize(action.spokenReply);
+      if (wavBytes.length === 0) {
+        res.status(500).json({ detail: "TTS returned no audio." });
+        return;
+      }
 
-    res.json({
-      transcript,
-      ...actionPayload(action),
-      audio_base64: wavBytes.toString("base64"),
-      mime_type: "audio/wav",
-    });
+      res.json({
+        transcript,
+        ...actionPayload(action),
+        audio_base64: wavBytes.toString("base64"),
+        mime_type: "audio/wav",
+      });
+    } catch (error) {
+      next(error);
+    }
   },
 );
 
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   console.error("[server] Unhandled error:", err);
+  if (err instanceof SpeechWorkerError) {
+    res.status(503).json({ detail: err.message });
+    return;
+  }
   res.status(500).json({ detail: "Internal server error." });
 });
 
@@ -358,23 +389,14 @@ wss.on("connection", (ws: WebSocket) => {
         } catch (error) {
           console.error(`Could not save debug audio to ${debugPath}:`, error);
         }
-        const waveform = asr.to16kMono(rawAudio, `turn.${audioFormat}`);
-        let peak = 0;
-        let energy = 0;
-        for (let i = 0; i < waveform.length; i += 1) {
-          const sample = waveform[i];
-          const abs = Math.abs(sample);
-          if (abs > peak) peak = abs;
-          energy += sample * sample;
-        }
-        const rms = waveform.length > 0 ? Math.sqrt(energy / waveform.length) : 0;
+        const metrics = await asr.audioMetrics(rawAudio, `turn.${audioFormat}`);
         console.info(
-          `BROWSER TURN: ${rawAudio.length} bytes | ${(waveform.length / 16000).toFixed(2)} sec | peak=${peak.toFixed(4)} | rms=${rms.toFixed(4)}`,
+          `BROWSER TURN: ${rawAudio.length} bytes | ${metrics.duration_seconds.toFixed(2)} sec | peak=${metrics.peak.toFixed(4)} | rms=${metrics.rms.toFixed(4)}`,
         );
       }
 
       const started = performance.now();
-      const transcript = asr.transcribe(
+      const transcript = await asr.transcribe(
         rawAudio,
         `turn.${audioFormat}`,
         session.language,
@@ -399,7 +421,7 @@ wss.on("connection", (ws: WebSocket) => {
       const sentences = splitSentences(action.spokenReply);
       for (let index = 0; index < sentences.length; index += 1) {
         if (generation !== session.generation) return;
-        const wavBytes = tts.synthesize(sentences[index]);
+        const wavBytes = await tts.synthesize(sentences[index]);
         if (generation !== session.generation) return;
         if (wavBytes.length === 0) {
           throw new Error("TTS returned no audio for a reply sentence.");
@@ -542,12 +564,26 @@ wss.on("connection", (ws: WebSocket) => {
 });
 
 if (WARMUP_ON_START) {
-  console.info("Warming up Kasa ASR and TTS engine stubs...");
-  asr.warmup();
-  tts.warmup();
-  modelsWarmedUp = true;
-  console.info("Speech engine stubs ready.");
+  console.info("Warming up Kasa ASR and TTS engines...");
+  void pythonSpeechWorker
+    .warmup()
+    .then(() => console.info("Speech engines ready."))
+    .catch((error: unknown) =>
+      console.error("[speech-worker] Model warmup failed:", error),
+    );
 }
+
+server.on("close", () => pythonSpeechWorker.stop());
+
+const shutdown = (): void => {
+  for (const client of wss.clients) {
+    client.close(1001, "Server shutting down.");
+  }
+  server.close();
+};
+
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
 
 server.listen(PORT, HOST, () => {
   console.info(`Live Voice Navigation Server listening on http://${HOST}:${PORT}`);
