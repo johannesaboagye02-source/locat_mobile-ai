@@ -34,6 +34,7 @@ export function prepareForTTS(text: string): string {
     .replace(/\s*\|\s*/g, ". ")
     .replace(/\s*—\s*/g, ", ")
     .replace(/\s+([,.;!?])/g, "$1")
+    .replace(/\.{2}(?!\.)/g, ".")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -124,6 +125,37 @@ export function blendEnGhReply(text: string, intent: string): string {
     ledger_add_sale: "Awie!",
     ledger_summary: "Yoo, wo account:",
     ledger_clear: "Yoo,",
+    notifications_list: "Yoo, wo alerts:",
+    notifications_add: "Awie!",
+    notifications_read: "Yoo, tie:",
+    notifications_dismiss: "Yoo,",
+    notifications_clear: "Awie!",
+    screen_read: "Hwɛ wo screen:",
+    memory_save: "Awie, makae:",
+    memory_recall: "Yoo, mekae:",
+    memory_delete: "Yoo,",
+    memory_clear: "Yoo,",
+    reasoning_trace: "Hwɛ me reasoning:",
+    deep_search: "Merehwehwɛ mu yie:",
+    summarize: "Yoo, ne tiawa nie:",
+    kid_explain: "Yoo, momma yɛnsua:",
+    kid_progress: "Ayekoo! Wo progress:",
+    scam_check: "Hwɛ security:",
+    price_log: "Awie! Makora price:",
+    price_trend: "Yoo, wo prices:",
+    weather_live: "Wiem tebea:",
+    latest_news: "Kaseɛbɔ foforɔ:",
+    role_set: "Akwaaba!",
+    speech_rate: "Yoo,",
+    find_buyers: "Merehwehwɛ buyers,",
+    bulk_sourcing: "Mereboa wo,",
+    transport_flow: "Yoo,",
+    transport_confirmation: "Yoo, confirm:",
+    transport_unavailable: "Mereboa wo,",
+    order_status: "Yoo, hwɛ:",
+    order_guidance: "Yoo, hwɛ:",
+    app_guide: "Yoo, hwɛ:",
+    diagnosis_followup: "Yoo, tie:",
     fallback: "Mete wo,",
   };
 

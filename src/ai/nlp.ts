@@ -485,8 +485,23 @@ const NON_CROP_FUZZY_WORDS = new Set([
   "sales", "costs", "spent", "total", "acres", "bags", "crates", "kilos", "hours",
 ]);
 
+const CROP_EXTRACT_CACHE = new Map<string, string | null>();
+const MAX_CROP_CACHE = 512;
+
 export function extractCrop(text: string): string | null {
   const lower = (text || "").toLowerCase();
+  const cached = CROP_EXTRACT_CACHE.get(lower);
+  if (cached !== undefined) return cached;
+  const result = computeExtractCrop(lower, text);
+  if (CROP_EXTRACT_CACHE.size >= MAX_CROP_CACHE) {
+    const oldest = CROP_EXTRACT_CACHE.keys().next().value;
+    if (oldest !== undefined) CROP_EXTRACT_CACHE.delete(oldest);
+  }
+  CROP_EXTRACT_CACHE.set(lower, result);
+  return result;
+}
+
+function computeExtractCrop(lower: string, text: string): string | null {
   const folded = normalizeText(text, true);
 
   // 1. Exact match (original and folded)

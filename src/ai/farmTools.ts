@@ -30,10 +30,53 @@ export class LocalFarmNotebook {
   private readonly notes = new Map<string, FarmNote[]>();
   private readonly ledger = new Map<string, LedgerEntry[]>();
   private nextId = 1;
+  private onChange?: () => void;
+
+  setOnChange(cb: () => void): void {
+    this.onChange = cb;
+  }
+
+  exportState(): Record<string, unknown> {
+    const notesObj: Record<string, FarmNote[]> = {};
+    for (const [sid, list] of this.notes.entries()) notesObj[sid] = list;
+    const ledgerObj: Record<string, LedgerEntry[]> = {};
+    for (const [sid, list] of this.ledger.entries()) ledgerObj[sid] = list;
+    return { nextId: this.nextId, notes: notesObj, ledger: ledgerObj };
+  }
+
+  importState(raw?: Record<string, unknown>): void {
+    if (!raw) return;
+    if (typeof raw.nextId === "number" && raw.nextId > this.nextId) {
+      this.nextId = raw.nextId;
+    }
+    if (raw.notes && typeof raw.notes === "object" && !Array.isArray(raw.notes)) {
+      for (const [sid, list] of Object.entries(raw.notes)) {
+        if (Array.isArray(list)) this.notes.set(sid, list as FarmNote[]);
+      }
+    }
+    if (raw.ledger && typeof raw.ledger === "object" && !Array.isArray(raw.ledger)) {
+      for (const [sid, list] of Object.entries(raw.ledger)) {
+        if (Array.isArray(list)) this.ledger.set(sid, list as LedgerEntry[]);
+      }
+    }
+  }
+
+  notifyChanged(): void {
+    this.onChange?.();
+  }
 
   clearSession(sessionId: string): void {
     this.notes.delete(sessionId);
     this.ledger.delete(sessionId);
+    this.onChange?.();
+  }
+
+  listNotes(sessionId: string): FarmNote[] {
+    return this.getNotes(sessionId).map((n) => ({ ...n }));
+  }
+
+  listLedger(sessionId: string): LedgerEntry[] {
+    return this.getLedger(sessionId).map((e) => ({ ...e }));
   }
 
   private getNotes(sessionId: string): FarmNote[] {
