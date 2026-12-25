@@ -1,117 +1,51 @@
 from __future__ import annotations
 
-import importlib.util
 import io
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 from math import gcd
-from typing import Any, Callable
 
 import numpy as np
-import onnxruntime as ort
 import soundfile as sf
-from huggingface_hub import snapshot_download
+from faster_whisper import WhisperModel
 from scipy.signal import resample_poly
-from transformers import AutoProcessor
 
 
 class KasaASREngine:
-    """CPU Automatic Speech Recognition using the Kasa mobile ONNX model."""
+    """CPU Automatic Speech Recognition using the compact Kasa CTranslate2 model."""
 
     def __init__(self, repo_id: str | None = None) -> None:
         self.repo_id = repo_id or os.getenv(
-            "KASA_ASR_REPO", "JOHANNES02/kasaASR-mobile"
+            "KASA_ASR_REPO", "JOHANNES02/kasaASR-mobile-tiny"
         )
         self._lock = threading.Lock()
-        self._processor: Any | None = None
-        self._session: ort.InferenceSession | None = None
-        self._postprocess_fn: Callable[[str], str] | None = None
+        self._model: WhisperModel | None = None
         self._ffmpeg_bin = shutil.which("ffmpeg")
 
-    def _build_session_options(self) -> ort.SessionOptions:
-        options = ort.SessionOptions()
-        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        options.intra_op_num_threads = min(os.cpu_count() or 4, 8)
-        options.inter_op_num_threads = 1
-        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        return options
-
-    def _load_repo_postprocessor(self, model_dir: str) -> None:
-        if model_dir not in sys.path:
-            sys.path.insert(0, model_dir)
-
-        number_path = os.path.join(model_dir, "kasa_numbers.py")
-        postprocess_path = os.path.join(model_dir, "kasa_postprocess.py")
-        number_fn = self._load_postprocess_function(
-            number_path, "kasa_numbers", "words_to_digits"
-        )
-        postprocess_fn = self._load_postprocess_function(
-            postprocess_path, "kasa_postprocess", "postprocess_v2"
-        )
-
-        if number_fn is not None or postprocess_fn is not None:
-
-            def combined(text: str) -> str:
-                if number_fn is not None:
-                    text = number_fn(text, lang="auto")
-                if postprocess_fn is not None:
-                    text = postprocess_fn(text)
-                return text
-
-            self._postprocess_fn = combined
-
-    @staticmethod
-    def _load_postprocess_function(
-        path: str, module_name: str, function_name: str
-    ) -> Callable[..., str] | None:
-        if not os.path.exists(path):
-            return None
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load ASR postprocessor: {path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        function = getattr(module, function_name, None)
-        if not callable(function):
-            raise ImportError(f"{path} does not define {function_name}()")
-        return function
-
     def load(self) -> None:
-        if self._session is not None:
+        if self._model is not None:
             return
         with self._lock:
-            if self._session is None:
-                model_dir = (
-                    self.repo_id
-                    if os.path.isdir(self.repo_id)
-                    else snapshot_download(repo_id=self.repo_id)
-                )
-                self._load_repo_postprocessor(model_dir)
-                self._processor = AutoProcessor.from_pretrained(model_dir)
-                self._session = ort.InferenceSession(
-                    os.path.join(model_dir, "model_quantized.onnx"),
-                    sess_options=self._build_session_options(),
-                    providers=["CPUExecutionProvider"],
+            if self._model is None:
+                self._model = WhisperModel(
+                    self.repo_id,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=min(os.cpu_count() or 4, 8),
                 )
 
     def warmup(self) -> None:
         """Pre-load model weights and run a short inference."""
         self.load()
-        if self._session is not None and self._processor is not None:
-            dummy = np.zeros(16000, dtype=np.float32)
-            inputs = self._processor(dummy, sampling_rate=16000, return_tensors="np")
-            self._session.run(
-                ["logits"],
-                {
-                    "input_features": inputs["input_features"].astype("float32"),
-                    "attention_mask": inputs["attention_mask"].astype("int32"),
-                },
+        if self._model is not None:
+            segments, _ = self._model.transcribe(
+                np.zeros(16000, dtype=np.float32),
+                beam_size=1,
             )
+            list(segments)
 
     def _decode_ffmpeg(self, audio_bytes: bytes) -> np.ndarray | None:
         if not self._ffmpeg_bin:
@@ -204,25 +138,23 @@ class KasaASREngine:
         filename: str = "audio.wav",
         language: str | None = "tw",
     ) -> str:
-        """Transcribe raw audio; language is accepted for server API compatibility."""
+        """Transcribe raw audio; Twi uses automatic language detection."""
         self.load()
-        waveform = self._to_16k_mono(audio_bytes, filename=filename)
-        waveform = self._normalize_and_trim(waveform)
+        waveform = self._normalize_and_trim(
+            self._to_16k_mono(audio_bytes, filename=filename)
+        )
         if len(waveform) < 1600:
             return ""
+        if self._model is None:
+            raise RuntimeError("ASR model failed to load.")
 
-        inputs = self._processor(waveform, sampling_rate=16000, return_tensors="np")
-        logits = self._session.run(
-            ["logits"],
-            {
-                "input_features": inputs["input_features"].astype("float32"),
-                "attention_mask": inputs["attention_mask"].astype("int32"),
-            },
-        )[0]
-        raw_text = self._processor.batch_decode(
-            np.argmax(logits, axis=-1), skip_special_tokens=True
-        )[0].strip()
-
-        if raw_text and self._postprocess_fn is not None:
-            return self._postprocess_fn(raw_text).strip()
-        return raw_text
+        model_language = "en" if language in {"en", "en-GH"} else None
+        segments, _ = self._model.transcribe(
+            waveform,
+            language=model_language,
+            beam_size=1,
+            vad_filter=True,
+        )
+        return " ".join(
+            segment.text.strip() for segment in segments if segment.text.strip()
+        ).strip()

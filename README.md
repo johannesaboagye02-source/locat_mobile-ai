@@ -18,13 +18,14 @@ offline and open-ended questions use a simple fallback.
 
 Run `python -m unittest tests.test_conversation_engine` for the AI module tests.
 Run `python app.py` to warm up the speech models and exercise the AI → TTS → ASR
-flow; the first run downloads the configured faster-whisper ASR model (defaults
-to `small`) and TTS model checkpoint. Set `KASA_ASR_MODEL` to choose another
-faster-whisper model size. English-Ghana requests are decoded as English; Twi
-uses automatic language detection because Whisper has no explicit Akan/Twi
-language code, so Twi recognition remains best-effort. ASR does not use a
-domain-word prompt because it caused the model to echo suggested words that
-were not spoken. Twi is the default
+flow; the first run downloads the configured Faster-Whisper model
+(`JOHANNES02/kasaASR-mobile-tiny` by default) and TTS model checkpoint. Set
+`KASA_ASR_REPO` to another Hugging Face model ID or a local CTranslate2 model
+directory. English-Ghana requests are decoded as English; Twi uses automatic
+language detection because Whisper has no explicit Akan/Twi language code, so
+Twi recognition remains best-effort. ASR does not use a domain-word prompt
+because it can cause the model to echo suggested words that were not spoken.
+Twi is the default
 language for the browser, API requests, ASR hints and Kofi's replies; Ghanaian
 English remains selectable.
 
