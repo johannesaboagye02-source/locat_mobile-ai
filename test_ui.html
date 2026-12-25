@@ -19,6 +19,18 @@
 
     * { box-sizing: border-box; }
 
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     body {
       min-height: 100vh;
       margin: 0;
@@ -285,6 +297,28 @@
         elements.slotsPill.textContent = `Detected: ${JSON.stringify(slots)}`;
       } else {
         elements.slotsPill.style.display = "none";
+      }
+
+      sendSocketMessage({
+        type: "screen_context",
+        screen_name: target,
+        title: screen.title,
+        raw_text: screen.desc
+      });
+    }
+
+    async function refreshServerStatus() {
+      try {
+        const response = await fetch("/health", { headers: { "Accept": "application/json" } });
+        if (!response.ok) throw new Error(`Health check returned ${response.status}.`);
+        const health = await response.json();
+        elements.wsStatus.textContent = health.status === "ok"
+          ? (health.models_warmed_up ? "Connected + Speech Ready" : "Connected + Speech Loading")
+          : "Server Error";
+        elements.wsStatus.classList.toggle("online", health.status === "ok");
+      } catch {
+        elements.wsStatus.textContent = "Server unavailable";
+        elements.wsStatus.classList.remove("online");
       }
     }
 
@@ -796,6 +830,8 @@
 
     buildNavigation();
     connectWebSocket();
+    refreshServerStatus();
+    window.setInterval(refreshServerStatus, 30000);
     updateMicButton();
   </script>
 </body>
